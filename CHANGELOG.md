@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/sondresjolyst/tumogroup-monitor/compare/v0.2.2...v0.2.3) (2026-11-30)
+
+
+### Dependencies
+
+* **docker:** update node from e6bedef to abe7e5a ([a2480dd](https://github.com/sondresjolyst/tumogroup-monitor/commit/a2480dd9c7f30a9166f4e0b734c8412f0b18cfe5))
+
 ## [0.2.2](https://github.com/sondresjolyst/tumogroup-monitor/compare/v0.2.1...v0.2.2) (2026-11-22)
 
 
