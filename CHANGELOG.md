@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.3](https://github.com/sondresjolyst/tumogroup-monitor/compare/v0.2.2...v0.2.3) (2026-12-06)
+
+
+### Dependencies
+
+* **docker:** update node from 26.13.1-slim to 26.14.0-slim ([4215b1f](https://github.com/sondresjolyst/tumogroup-monitor/commit/4215b1f842f7f00c3125ae3b338348880c19f007))
+* **docker:** update node from e6bedef to abe7e5a ([a2480dd](https://github.com/sondresjolyst/tumogroup-monitor/commit/a2480dd9c7f30a9166f4e0b734c8412f0b18cfe5))
+* **npm:** update @sjolystinnovation/app-kit from 1.7.0 to 1.8.0 ([9c089de](https://github.com/sondresjolyst/tumogroup-monitor/commit/9c089deac67d6004218204d25195ca13455d45e4))
+
 ## [0.2.2](https://github.com/sondresjolyst/tumogroup-monitor/compare/v0.2.1...v0.2.2) (2026-11-22)
 
 
