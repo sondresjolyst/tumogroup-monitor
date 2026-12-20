@@ -17,8 +17,8 @@
   "dependencies": {
     "@heroicons/react": "2.2.0",
     "@sjolystinnovation/app-kit": "1.11.0",
-    "fflate": "0.8.3",
-    "next": "16.5.0",
+    "fflate": "0.8.4",
+    "next": "16.5.1",
     "next-auth": "4.24.15",
     "pg": "8.23.1",
     "react": "19.3.1",
