@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.5](https://github.com/sondresjolyst/tumogroup-monitor/compare/v0.2.4...v0.2.5) (2026-12-20)
+
+
+### Dependencies
+
+* **npm:** update @sjolystinnovation/app-kit from 1.11.0 to 1.12.0 ([3f799a9](https://github.com/sondresjolyst/tumogroup-monitor/commit/3f799a9a9aa2cf6e0b9475265568d9fa8dea373f))
+* **npm:** update fflate from 0.8.3 to 0.8.4 ([8afd0ea](https://github.com/sondresjolyst/tumogroup-monitor/commit/8afd0eaed224040b56cd83cb01341cd68c266e75))
+* **npm:** update next from 16.5.0 to 16.5.1 ([8afd0ea](https://github.com/sondresjolyst/tumogroup-monitor/commit/8afd0eaed224040b56cd83cb01341cd68c266e75))
+
 ## [0.2.4](https://github.com/sondresjolyst/tumogroup-monitor/compare/v0.2.3...v0.2.4) (2026-12-13)
 
 
