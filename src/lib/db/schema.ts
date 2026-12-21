@@ -1,5 +1,6 @@
 // The migrations live in strings so they survive bundling into the job image.
-// Grants are not set here. The bootstrap script sets default privileges for the page role.
+// Grants are not set here. The bootstrap script sets default privileges for tables the job role
+// creates, so a table that a migration makes is readable by the page role.
 
 /** Applied in order, once each. Every step is safe to run on a database made before steps were counted. */
 export const migrations: Array<{ version: number; sql: string }> = [
@@ -26,7 +27,7 @@ DROP TABLE IF EXISTS runs;
 
 CREATE TABLE runs (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    pod_name text NOT NULL,
+    pod_name text NOT NULL UNIQUE,
     dry_run boolean NOT NULL,
     started_at timestamptz NOT NULL,
     finished_at timestamptz NOT NULL,

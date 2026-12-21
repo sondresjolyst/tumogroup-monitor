@@ -42,6 +42,10 @@ beforeEach(() => {
                 calls.push('saveFailure');
                 saved.error = message;
             }),
+            clearFailure: vi.fn(async () => {
+                calls.push('clearFailure');
+                saved.error = null;
+            }),
         },
         log: vi.fn(),
     };
@@ -56,9 +60,12 @@ describe('refresh', () => {
         expect(saved.model).not.toHaveProperty('warnings');
     });
 
-    it('does nothing and saves no failure before any run has stored a report', async () => {
+    it('does nothing and clears an old failure before any run has stored a report', async () => {
         deps.store.readCurrentReport = vi.fn(async () => null);
+        saved.error = 'An old failure.';
         await refresh(deps, now);
+        expect(saved.error).toBeNull();
+        expect(calls).toContain('clearFailure');
         expect(deps.store.saveSuccess).not.toHaveBeenCalled();
         expect(deps.store.saveFailure).not.toHaveBeenCalled();
         expect(client.listOpenRenovatePrs).not.toHaveBeenCalled();

@@ -2,7 +2,7 @@ import { runLogsUrl, type GrafanaConfig } from '@/lib/grafana';
 import { runRows } from '@/lib/model/build';
 import type { RenovateRun } from '@/lib/model/types';
 import type { Schedule } from '@/lib/schedule';
-import { formatDuration, formatOslo, formatOsloTime } from './format';
+import { formatDuration, formatOslo } from './format';
 import { Cell, EmptyText, ExternalLink, Row, Section, Table } from './ui';
 
 const SHOWN_RUNS = 20;
@@ -14,7 +14,7 @@ export function RunHistory({ runs, schedule, grafana }: { runs: RenovateRun[]; s
             {rows.length === 0 ? (
                 <EmptyText>No runs recorded.</EmptyText>
             ) : (
-                <Table names={['Planned', 'Started', 'Late since', 'Duration', 'Conclusion', 'Kind']}>
+                <Table names={['Planned', 'Started', 'Delay', 'Duration', 'Conclusion', 'Kind']}>
                     {rows.map((row) => (
                         <Row key={row.id}>
                             <Cell label={row.plannedSlot ? 'Planned' : undefined} kind="time">
@@ -23,9 +23,8 @@ export function RunHistory({ runs, schedule, grafana }: { runs: RenovateRun[]; s
                             <Cell label="Started" kind="time">
                                 {formatOslo(row.startedAt)}
                             </Cell>
-                            <Cell label={row.plannedSlot ? 'Late since' : undefined} kind="time">
-                                {row.plannedSlot &&
-                                    `${formatOsloTime(row.plannedSlot)}, ${formatDuration(new Date(row.startedAt).getTime() - new Date(row.plannedSlot).getTime())}`}
+                            <Cell label={row.plannedSlot ? 'Delay' : undefined} kind="time">
+                                {row.plannedSlot && formatDuration(new Date(row.startedAt).getTime() - new Date(row.plannedSlot).getTime())}
                             </Cell>
                             <Cell label="Duration" kind="time">
                                 {formatDuration(row.durationMs)}

@@ -9,8 +9,9 @@ import { describeError } from './errors';
 import { createStore, openPool, type Store } from './db';
 
 const DEFAULT_REPORT_DIR = '/report';
-const MAX_REPORT_BYTES = 100 * 1024 * 1024;
-const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+const MAX_REPORT_BYTES = 32 * 1024 * 1024;
+/** The form `date -u +%Y-%m-%dT%H:%M:%SZ` writes, and nothing else. */
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const EXIT_CODE = /^\d{1,3}$/;
 
 /** What the Renovate container left in the report directory. */
@@ -30,9 +31,13 @@ async function readText(path: string): Promise<string | null> {
     }
 }
 
+/** A time that does not read back the same, such as 30 February, counts as missing. */
 function parseTime(text: string | null): Date | null {
     const value = text?.trim() ?? '';
-    return TIMESTAMP.test(value) ? new Date(value) : null;
+    if (!TIMESTAMP.test(value)) return null;
+    const date = new Date(value);
+    if (!Number.isFinite(date.getTime()) || date.toISOString() !== value.replace('Z', '.000Z')) return null;
+    return date;
 }
 
 function parseExitCode(text: string | null): number | null {
@@ -49,7 +54,7 @@ async function readReport(path: string): Promise<RunFiles['report']> {
     } catch {
         return { error: 'The run wrote no report.' };
     }
-    if (size > MAX_REPORT_BYTES) return { error: 'The report is larger than 100 MB.' };
+    if (size > MAX_REPORT_BYTES) return { error: 'The report is larger than 32 MiB.' };
     const text = await readText(path);
     if (text === null) return { error: 'The report could not be read.' };
     try {
@@ -99,16 +104,16 @@ export interface IngestDeps {
 export async function ingest(deps: IngestDeps, files: RunFiles, settings: IngestSettings, now: Date): Promise<number> {
     const log = deps.log ?? console.log;
     const checked = checkReport(files.report);
-    const timesKnown = files.startedAt !== null && files.finishedAt !== null;
+    const timesKnown = files.startedAt !== null && files.finishedAt !== null && files.startedAt <= files.finishedAt;
     const conclusion: RunConclusion = files.exitCode === 0 && timesKnown && checked.error === null ? 'success' : 'failure';
     const finishedAt = files.finishedAt ?? now;
     const startedAt = files.startedAt ?? finishedAt;
     const promote = conclusion === 'success' && !settings.dryRun;
     if (files.exitCode === null) log('The run left no exit code, so it counts as failed.');
-    if (!timesKnown) log('The run left no start or finish time, so it counts as failed.');
+    if (!timesKnown) log('The run left no valid start and finish time, so it counts as failed.');
     if (checked.error) log(`The report was not stored: ${checked.error}`);
 
-    let id: string;
+    let id: string | null;
     try {
         await deps.store.applySchema();
         id = await deps.store.recordRun(
@@ -128,7 +133,11 @@ export async function ingest(deps: IngestDeps, files: RunFiles, settings: Ingest
         log(`Could not record the run (${describeError(error)}).`);
         return 1;
     }
-    log(`Recorded ${settings.dryRun ? 'dry run' : 'run'} ${id} from pod ${settings.podName} as ${conclusion}${promote ? ', with the current report' : ''}.`);
+    if (id === null) {
+        log(`The run of pod ${settings.podName} was already recorded, so nothing changed.`);
+    } else {
+        log(`Recorded ${settings.dryRun ? 'dry run' : 'run'} ${id} from pod ${settings.podName} as ${conclusion}${promote ? ', with the current report' : ''}.`);
+    }
 
     if (files.exitCode === null) return 1;
     if (files.exitCode !== 0) return files.exitCode;

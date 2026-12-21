@@ -6,11 +6,11 @@ A private web page that shows the state of Renovate across all repositories, inc
 
 Renovate runs in Kubernetes. On each schedule a CronJob starts one pod:
 
-1. The init container `token` runs `node job/token.mjs`. It creates a GitHub App installation token and writes it to a file.
+1. The init container `token` runs `node job/token.mjs`. It creates a GitHub App installation token and writes it to a file. When that fails it logs a short reason, writes no file and still exits 0, so the run is recorded as failed with exit code 78.
 2. The init container `renovate` runs Renovate with that token. It writes `started-at`, `finished-at`, `exit-code` and `report.json` to a shared directory.
 3. The main container `ingest` runs `node job/ingest.mjs`. It records the run and, for a real run that succeeded with a valid report, makes that report the current one.
 
-A dry run is recorded but never becomes the current report. A missing exit code, a non-zero exit code or a report that fails the checks counts as a failed run. The `ingest` job exits with the exit code of Renovate, or 1 when that code is missing, the report was not used, or the run could not be recorded.
+A dry run is recorded but never becomes the current report. A missing exit code, a non-zero exit code, a missing or wrong start or finish time, or a report that fails the checks or is larger than 32 MiB counts as a failed run. Each pod is recorded once, so a second ingest of the same pod changes nothing. The `ingest` job exits with the exit code of Renovate, or 1 when that code is missing, the report was not used, or the run could not be recorded.
 
 The `refresh` CronJob runs `node job/refresh.mjs` every 15 minutes. It builds the page model from the current report and the open pull requests and their checks. The page reads only the database.
 
@@ -31,7 +31,7 @@ The page needs these:
 - `GRAFANA_LOKI_DATASOURCE_UID`: the UID of the Loki data source for those links.
 - `RENOVATE_LOG_NAMESPACE`: the namespace of the Renovate pods, used in the log query.
 
-A run counts for a planned slot by its start time, so a run started by hand counts like a planned one.
+A run counts for a planned slot by its start time, so a run started by hand counts like a planned one. In the run history a real run belongs to a slot when it starts within 15 minutes after it. A dry run never does.
 
 The refresh job needs these:
 

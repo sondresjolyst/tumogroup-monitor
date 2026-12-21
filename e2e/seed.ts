@@ -61,7 +61,7 @@ async function main() {
         await recordRun(pool, run(seedTime - HOUR_MS, 6, { podName: 'renovate-manual-dry', dryRun: true, report: fixture }), false);
         const model = sanitizeModel(buildModel(parseReport(fixture), prs, MODEL_TIME));
         // The last refresh was 33 hours ago on the real clock, so the page must warn that the data is old.
-        if (!(await saveSuccess(pool, model, current, at(seedTime - 33 * HOUR_MS)))) throw new Error('The model was not saved.');
+        if (!current || !(await saveSuccess(pool, model, current, at(seedTime - 33 * HOUR_MS)))) throw new Error('The model was not saved.');
     } finally {
         await pool.end();
     }

@@ -4,6 +4,9 @@ import { MODEL_VERSION, type PageModel } from '@/lib/model/types';
 import { migrations } from './schema';
 import {
     applySchema,
+    clearFailure,
+    insertRun,
+    promoteReport,
     pruneRuns,
     readCurrentReport,
     readLatest,
@@ -34,8 +37,10 @@ const model: PageModel = {
 
 const daysAgo = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1000);
 
+let podCount = 0;
+
 const newRun = (overrides: Partial<NewRun> = {}): NewRun => ({
-    podName: 'renovate-1',
+    podName: `renovate-${++podCount}`,
     dryRun: false,
     startedAt: daysAgo(1),
     finishedAt: daysAgo(1),
@@ -45,6 +50,12 @@ const newRun = (overrides: Partial<NewRun> = {}): NewRun => ({
     reportError: null,
     ...overrides,
 });
+
+async function record(run: NewRun, promote: boolean): Promise<string> {
+    const id = await recordRun(pool, run, promote);
+    if (!id) throw new Error('The run was not recorded');
+    return id;
+}
 
 /** The tables as the GitHub Actions version of the job left them. */
 async function createOldSchema() {
@@ -80,7 +91,7 @@ afterAll(async () => {
 
 describe('applySchema', () => {
     it('can run twice without losing data', async () => {
-        const id = await recordRun(pool, newRun(), true);
+        const id = await record(newRun(), true);
         await saveSuccess(pool, model, id, new Date('2026-11-01T10:00:00Z'));
         await applySchema(pool);
         expect((await readLatest(pool)).model).toEqual(model);
@@ -100,7 +111,7 @@ describe('applySchema', () => {
             lastError: null,
             lastErrorAt: null,
         });
-        const id = await recordRun(pool, newRun(), true);
+        const id = await record(newRun(), true);
         expect((await readLatest(pool)).reportRunId).toBe(id);
         const versions = await pool.query('SELECT version FROM schema_migrations ORDER BY version');
         expect(versions.rows.map((row) => row.version)).toEqual(migrations.map((migration) => migration.version));
@@ -118,12 +129,12 @@ describe('recordRun', () => {
     it('stores every field and gives the run a generated id', async () => {
         const startedAt = new Date('2026-11-01T20:30:00Z');
         const finishedAt = new Date('2026-11-01T20:41:00Z');
-        const id = await recordRun(pool, newRun({ startedAt, finishedAt, exitCode: 2, conclusion: 'failure', report: null, reportError: 'bad' }), false);
+        const id = await record(newRun({ podName: 'renovate-29000000-abcde', startedAt, finishedAt, exitCode: 2, conclusion: 'failure', report: null, reportError: 'bad' }), false);
         expect(id).toMatch(/^[0-9a-f-]{36}$/);
         expect(await readRuns(pool, 10)).toEqual([
             {
                 id,
-                podName: 'renovate-1',
+                podName: 'renovate-29000000-abcde',
                 dryRun: false,
                 startedAt: startedAt.toISOString(),
                 finishedAt: finishedAt.toISOString(),
@@ -136,20 +147,56 @@ describe('recordRun', () => {
     });
 
     it('promotes the report only when asked', async () => {
-        const first = await recordRun(pool, newRun(), true);
-        await recordRun(pool, newRun({ dryRun: true, startedAt: daysAgo(0.5) }), false);
+        const first = await record(newRun(), true);
+        await record(newRun({ dryRun: true, startedAt: daysAgo(0.5) }), false);
         expect((await readLatest(pool)).reportRunId).toBe(first);
         expect(await readCurrentReport(pool)).toEqual({ runId: first, raw: { repositories: { a: 1 } } });
     });
 
     it('never moves the current report back to a run that started earlier', async () => {
-        const newer = await recordRun(pool, newRun({ startedAt: daysAgo(1) }), true);
-        await recordRun(pool, newRun({ startedAt: daysAgo(2) }), true);
+        const newer = await record(newRun({ startedAt: daysAgo(1) }), true);
+        await record(newRun({ startedAt: daysAgo(2) }), true);
         expect((await readLatest(pool)).reportRunId).toBe(newer);
     });
 
+    it('a second ingest of the same pod changes nothing and returns null', async () => {
+        const first = await record(newRun({ podName: 'renovate-same' }), true);
+        expect(await recordRun(pool, newRun({ podName: 'renovate-same', startedAt: new Date(), exitCode: 9, conclusion: 'failure' }), true)).toBeNull();
+        const runs = await readRuns(pool, 10);
+        expect(runs).toHaveLength(1);
+        expect(runs[0]).toMatchObject({ id: first, exitCode: 0, conclusion: 'success' });
+        expect((await readLatest(pool)).reportRunId).toBe(first);
+    });
+
+    it('two ingests at once leave the pointer on the newer run', async () => {
+        await record(newRun({ startedAt: daysAgo(5) }), true);
+        const older = await pool.connect();
+        const newer = await pool.connect();
+        try {
+            await older.query('BEGIN');
+            const olderId = await insertRun(older, newRun({ startedAt: daysAgo(2) }));
+            await newer.query('BEGIN');
+            const newerId = await insertRun(newer, newRun({ startedAt: daysAgo(1) }));
+            // The older run takes the row first. The newer one must wait for it and then read what it left.
+            await promoteReport(older, olderId!, daysAgo(2));
+            const waiting = promoteReport(newer, newerId!, daysAgo(1));
+            for (let attempt = 0; attempt < 100; attempt++) {
+                const blocked = await pool.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock'");
+                if (blocked.rows[0].n > 0) break;
+                await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+            await older.query('COMMIT');
+            await waiting;
+            await newer.query('COMMIT');
+            expect((await readLatest(pool)).reportRunId).toBe(newerId);
+        } finally {
+            older.release();
+            newer.release();
+        }
+    });
+
     it('refuses a conclusion other than success or failure', async () => {
-        await expect(recordRun(pool, newRun({ conclusion: 'cancelled' as never }), false)).rejects.toThrow(/check/);
+        await expect(record(newRun({ conclusion: 'cancelled' as never }), false)).rejects.toThrow(/check/);
     });
 });
 
@@ -159,7 +206,7 @@ describe('readCurrentReport', () => {
     });
 
     it('is null when the current run is a dry run, even if the pointer was set by hand', async () => {
-        const id = await recordRun(pool, newRun({ dryRun: true }), false);
+        const id = await record(newRun({ dryRun: true }), false);
         await pool.query('UPDATE current_state SET report_run_id = $1', [id]);
         expect(await readCurrentReport(pool)).toBeNull();
     });
@@ -181,7 +228,7 @@ describe('readLatest', () => {
         ['no version', { counts: {} }],
         ['another version', { ...model, modelVersion: MODEL_VERSION + 1 }],
     ])('reads a stored model with %s as outdated, with no model', async (_name, stored) => {
-        const id = await recordRun(pool, newRun(), true);
+        const id = await record(newRun(), true);
         await saveSuccess(pool, stored as unknown as PageModel, id, new Date('2026-11-01T10:00:00Z'));
         expect(await readLatest(pool)).toEqual({
             model: null,
@@ -196,7 +243,7 @@ describe('readLatest', () => {
 
 describe('readPageState', () => {
     it('returns the state and runs', async () => {
-        const id = await recordRun(pool, newRun(), true);
+        const id = await record(newRun(), true);
         await saveSuccess(pool, model, id, new Date('2026-11-01T10:00:00Z'));
         const page = await readPageState(pool, 10);
         expect(page.state?.model).toEqual(model);
@@ -225,7 +272,7 @@ describe('readPageState', () => {
 
 describe('saveSuccess', () => {
     it('stores the model and clears last_error', async () => {
-        const id = await recordRun(pool, newRun(), true);
+        const id = await record(newRun(), true);
         await saveFailure(pool, 'boom', new Date('2026-11-01T09:00:00Z'));
         expect(await saveSuccess(pool, model, id, new Date('2026-11-01T10:00:00Z'))).toBe(true);
         expect(await readLatest(pool)).toEqual({
@@ -239,8 +286,8 @@ describe('saveSuccess', () => {
     });
 
     it('saves nothing when another report became current in the meantime', async () => {
-        const older = await recordRun(pool, newRun({ startedAt: daysAgo(2) }), true);
-        await recordRun(pool, newRun({ startedAt: daysAgo(1) }), true);
+        const older = await record(newRun({ startedAt: daysAgo(2) }), true);
+        await record(newRun({ startedAt: daysAgo(1) }), true);
         expect(await saveSuccess(pool, model, older, new Date())).toBe(false);
         expect((await readLatest(pool)).model).toBeNull();
     });
@@ -266,18 +313,26 @@ describe('saveFailure', () => {
     });
 
     it('keeps the last model', async () => {
-        const id = await recordRun(pool, newRun(), true);
+        const id = await record(newRun(), true);
         await saveSuccess(pool, model, id, new Date('2026-11-01T10:00:00Z'));
         await saveFailure(pool, 'boom', new Date('2026-11-01T11:00:00Z'));
         expect(await readLatest(pool)).toMatchObject({ model, reportRunId: id, lastError: 'boom' });
     });
 });
 
+describe('clearFailure', () => {
+    it('clears the error and keeps the rest', async () => {
+        await saveFailure(pool, 'boom', new Date('2026-11-01T11:00:00Z'));
+        await clearFailure(pool);
+        expect(await readLatest(pool)).toMatchObject({ lastError: null, lastErrorAt: null });
+    });
+});
+
 describe('pruneRuns', () => {
     it('deletes runs older than 90 days, but keeps the run that holds the current report', async () => {
-        const current = await recordRun(pool, newRun({ startedAt: daysAgo(120) }), true);
-        await recordRun(pool, newRun({ startedAt: daysAgo(91) }), false);
-        const recent = await recordRun(pool, newRun({ startedAt: daysAgo(89) }), false);
+        const current = await record(newRun({ startedAt: daysAgo(120) }), true);
+        await record(newRun({ startedAt: daysAgo(91) }), false);
+        const recent = await record(newRun({ startedAt: daysAgo(89) }), false);
         await pruneRuns(pool);
         expect((await readRuns(pool, 10)).map((r) => r.id)).toEqual([recent, current]);
     });
@@ -285,9 +340,9 @@ describe('pruneRuns', () => {
 
 describe('readRuns', () => {
     it('returns the newest runs first, up to the limit', async () => {
-        const a = await recordRun(pool, newRun({ startedAt: daysAgo(3) }), false);
-        const b = await recordRun(pool, newRun({ startedAt: daysAgo(1) }), false);
-        const c = await recordRun(pool, newRun({ startedAt: daysAgo(2) }), false);
+        const a = await record(newRun({ startedAt: daysAgo(3) }), false);
+        const b = await record(newRun({ startedAt: daysAgo(1) }), false);
+        const c = await record(newRun({ startedAt: daysAgo(2) }), false);
         expect((await readRuns(pool, 2)).map((r) => r.id)).toEqual([b, c]);
         expect(a).toBeTruthy();
     });
@@ -299,7 +354,7 @@ describe('page role', () => {
     });
 
     it('can read', async () => {
-        await recordRun(pool, newRun(), true);
+        await record(newRun(), true);
         const client = await pool.connect();
         try {
             await client.query(`SET ROLE ${pageRole}`);

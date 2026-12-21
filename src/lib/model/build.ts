@@ -248,8 +248,9 @@ function problemRows(report: Report): ProblemRow[] {
 
 /** Exit codes the Renovate container writes for itself, besides Renovate's own. */
 const EXIT_REASONS: Record<number, string> = {
-    78: 'The Renovate token file was missing or empty.',
+    78: 'Could not create the Renovate token.',
     124: 'Renovate timed out.',
+    137: 'Renovate was killed after the timeout or ran out of memory.',
 };
 
 /** Why a run failed, in words, or null for a run that succeeded. */
@@ -257,10 +258,22 @@ export function failureReason(run: Pick<RenovateRun, 'conclusion' | 'exitCode' |
     if (run.conclusion === 'success') return null;
     if (run.exitCode === null) return 'The run left no exit code.';
     if (run.exitCode !== 0) return EXIT_REASONS[run.exitCode] ?? `Renovate exited with code ${run.exitCode}.`;
-    return run.reportError ? `The report was not used. ${run.reportError}` : 'The run left no start or finish time.';
+    return run.reportError ? `The report was not used. ${run.reportError}` : 'The run left no valid start and finish time.';
 }
 
-/** Runs are told apart by start time alone, because a run started by hand looks the same as a planned one. */
+/** A real run that starts this soon after a slot is taken as that slot's run. */
+const SLOT_WINDOW_MS = 15 * 60 * 1000;
+
+/**
+ * A run started by hand looks the same as a planned one, so the start time decides. A real run is
+ * planned when it starts within 15 minutes after a slot. A dry run is never planned.
+ */
+function plannedSlotOf(run: RenovateRun, schedule: Schedule, startedAt: Date): Date | null {
+    if (run.dryRun) return null;
+    const slot = plannedSlotBefore(schedule, startedAt);
+    return slot && startedAt.getTime() - slot.getTime() <= SLOT_WINDOW_MS ? slot : null;
+}
+
 export function runRows(runs: RenovateRun[], schedule: Schedule): RunRow[] {
     return runs
         .map((run) => {
@@ -269,7 +282,7 @@ export function runRows(runs: RenovateRun[], schedule: Schedule): RunRow[] {
                 id: run.id,
                 podName: run.podName,
                 dryRun: run.dryRun,
-                plannedSlot: plannedSlotBefore(schedule, startedAt)?.toISOString() ?? null,
+                plannedSlot: plannedSlotOf(run, schedule, startedAt)?.toISOString() ?? null,
                 startedAt: startedAt.toISOString(),
                 finishedAt: new Date(run.finishedAt).toISOString(),
                 durationMs: Math.max(0, new Date(run.finishedAt).getTime() - startedAt.getTime()),

@@ -103,7 +103,8 @@ describe('RenovateView', () => {
 
     it.each([
         [124, 'Renovate timed out.'],
-        [78, 'The Renovate token file was missing or empty.'],
+        [78, 'Could not create the Renovate token.'],
+        [137, 'Renovate was killed after the timeout or ran out of memory.'],
     ])('a run that exited with %i gives a readable reason', (exitCode, reason) => {
         show({ runs: [renovateRun({ conclusion: 'failure', exitCode, reportError: 'The run wrote no report.' })] });
         expect(within(section('Run history')).getAllByRole('row')[1].textContent).toContain(`failure. ${reason}`);
@@ -282,11 +283,11 @@ describe('RenovateView', () => {
         expect(hrefs(problems)).toContain('https://github.com/example-org/app-two');
 
         const history = section('Run history');
-        expect(headers(history)).toEqual(['Planned', 'Started', 'Late since', 'Duration', 'Conclusion', 'Kind']);
+        expect(headers(history)).toEqual(['Planned', 'Started', 'Delay', 'Duration', 'Conclusion', 'Kind']);
         const runRow = within(history).getAllByRole('row')[1];
         expect(runRow.textContent).toContain('Mon 2 Nov 03:15');
         expect(runRow.textContent).toContain('Mon 2 Nov 03:20');
-        expect(runRow.textContent).toContain('03:15, 5 min');
+        expect(runRow.textContent).toContain('Delay 5 min');
         expect(runRow.textContent).toContain('5 min 30 s');
         expect(runRow.textContent).toContain('success');
         expect(hrefs(runRow)).toEqual([]);
@@ -298,6 +299,28 @@ describe('RenovateView', () => {
         const url = new URL(href ?? '');
         expect(url.origin + url.pathname).toBe('https://grafana.example.test/explore');
         expect(url.searchParams.get('panes')).toContain('{namespace=\\"renovate\\", pod=\\"renovate-29000000-abcde\\"}');
+    });
+
+    it('a dry run and a real run outside any slot window are not planned', () => {
+        const schedule = { crons: ['30 21-23 * * 0', '30 22 * * 1-6'], timeZone: 'Europe/Oslo' };
+        const now = new Date('2026-12-21T23:00:00Z');
+        show({
+            config: { schedule, grafana: null },
+            now,
+            runs: [
+                renovateRun({ id: 'run-3', startedAt: '2026-12-21T21:40:00Z', finishedAt: '2026-12-21T21:50:00Z' }),
+                renovateRun({ id: 'run-2', dryRun: true, startedAt: '2026-12-21T20:08:00Z', finishedAt: '2026-12-21T20:14:00Z' }),
+                renovateRun({ id: 'run-1', startedAt: '2026-12-21T14:00:00Z', finishedAt: '2026-12-21T14:10:00Z' }),
+            ],
+        });
+        const rows = within(section('Run history')).getAllByRole('row').slice(1);
+        expect(rows[0].textContent).toContain('Planned Mon 21 Dec 22:30');
+        expect(rows[0].textContent).toContain('Delay 10 min');
+        expect(rows[1].textContent).toContain('Not planned');
+        expect(rows[1].textContent).toContain('Mon 21 Dec 21:08');
+        expect(rows[1].textContent).not.toContain('Delay');
+        expect(rows[2].textContent).toContain('Not planned');
+        expect(rows[2].textContent).not.toContain('Delay');
     });
 
     it('a run with no planned slot in the last 8 days says so', () => {
@@ -419,7 +442,7 @@ describe('RenovateView', () => {
             expect(labels('In cooldown')).toEqual(['Repo', 'Update', 'Cooldown', 'PR', 'Links']);
             expect(labels('Other open PRs')).toEqual(['Repo', 'Title', 'Age', 'Checks', 'Links']);
             expect(labels('Problems')).toEqual(['Kind', 'Repo', 'Package', 'Details']);
-            expect(labels('Run history')).toEqual(['Planned', 'Started', 'Late since', 'Duration', 'Conclusion', 'Kind']);
+            expect(labels('Run history')).toEqual(['Planned', 'Started', 'Delay', 'Duration', 'Conclusion', 'Kind']);
         });
 
         it('values that need a name show it, and others are for screen readers only', () => {

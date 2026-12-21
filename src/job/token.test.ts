@@ -60,17 +60,17 @@ describe('writeToken', () => {
         ['RENOVATE_TOKEN_FILE', { RENOVATE_TOKEN_FILE: '' }, 'RENOVATE_TOKEN_FILE is not set.'],
         ['RENOVATE_GITHUB_CLIENT_ID', { RENOVATE_GITHUB_CLIENT_ID: undefined }, 'Could not create the token: RENOVATE_GITHUB_CLIENT_ID is not set.'],
         ['RENOVATE_GITHUB_PRIVATE_KEY', { RENOVATE_GITHUB_PRIVATE_KEY: ' ' }, 'Could not create the token: RENOVATE_GITHUB_PRIVATE_KEY is not set.'],
-    ])('fails without %s', async (_name, overrides, message) => {
+    ])('without %s it logs why, writes nothing and exits 0', async (_name, overrides, message) => {
         const error = vi.fn();
-        expect(await writeToken(env(overrides), { error })).toBe(1);
+        expect(await writeToken(env(overrides), { error })).toBe(0);
         expect(error).toHaveBeenCalledWith(message);
         expect(existsSync(file)).toBe(false);
     });
 
-    it('fails with a short error when the app is not installed for the owner, and writes nothing', async () => {
+    it('logs a short error when the app is not installed for the owner, writes nothing and exits 0', async () => {
         state.installations = [{ id: 1, account: { login: 'someone-else' } }];
         const error = vi.fn();
-        expect(await writeToken(env(), { error })).toBe(1);
+        expect(await writeToken(env(), { error })).toBe(0);
         expect(error).toHaveBeenCalledWith('Could not create the token: The GitHub App is not installed for sondresjolyst.');
         expect(existsSync(file)).toBe(false);
     });

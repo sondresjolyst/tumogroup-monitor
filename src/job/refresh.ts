@@ -39,6 +39,7 @@ export async function refresh(deps: RefreshDeps, now: Date): Promise<void> {
         await store.pruneRuns();
         const current = await store.readCurrentReport();
         if (!current) {
+            await store.clearFailure();
             log('No Renovate run has stored a report yet, so there is nothing to refresh.');
             return;
         }

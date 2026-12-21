@@ -28,7 +28,7 @@ export interface NewRun {
     reportError: string | null;
 }
 
-async function inTransaction<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
+export async function inTransaction<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
@@ -57,40 +57,63 @@ export async function applySchema(pool: Pool): Promise<void> {
     });
 }
 
+/** Inserts a run, or returns null when a run of the same pod is already recorded. */
+export async function insertRun(client: PoolClient, run: NewRun): Promise<string | null> {
+    const inserted = await client.query<{ id: string }>(
+        `INSERT INTO runs (pod_name, dry_run, started_at, finished_at, exit_code, conclusion, report, report_error)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+         ON CONFLICT (pod_name) DO NOTHING
+         RETURNING id`,
+        [
+            run.podName,
+            run.dryRun,
+            run.startedAt,
+            run.finishedAt,
+            run.exitCode,
+            run.conclusion,
+            run.report === null ? null : JSON.stringify(run.report),
+            run.reportError,
+        ],
+    );
+    return inserted.rows[0]?.id ?? null;
+}
+
 /**
- * Records a run. When `promote` is set the run's report becomes the current report, unless a run
- * that started later is already current. Both happen in one transaction.
+ * Makes the run's report the current one, unless a run that started later is already current. The
+ * row lock makes a second ingest wait, and its update then reads the pointer the first one left.
  */
-export async function recordRun(pool: Pool, run: NewRun, promote: boolean): Promise<string> {
+export async function promoteReport(client: PoolClient, id: string, startedAt: Date): Promise<void> {
+    await client.query('SELECT report_run_id FROM current_state WHERE id FOR UPDATE');
+    await client.query(
+        `UPDATE current_state
+         SET report_run_id = $1
+         WHERE id
+           AND (report_run_id IS NULL
+                OR (SELECT started_at FROM runs WHERE runs.id = current_state.report_run_id) <= $2)`,
+        [id, startedAt],
+    );
+}
+
+/**
+ * Records a run in one transaction. When `promote` is set its report becomes the current report.
+ * A second ingest of the same pod changes nothing and returns null.
+ */
+export async function recordRun(pool: Pool, run: NewRun, promote: boolean): Promise<string | null> {
     return inTransaction(pool, async (client) => {
-        const inserted = await client.query<{ id: string }>(
-            `INSERT INTO runs (pod_name, dry_run, started_at, finished_at, exit_code, conclusion, report, report_error)
-             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
-             RETURNING id`,
-            [
-                run.podName,
-                run.dryRun,
-                run.startedAt,
-                run.finishedAt,
-                run.exitCode,
-                run.conclusion,
-                run.report === null ? null : JSON.stringify(run.report),
-                run.reportError,
-            ],
-        );
-        const id = inserted.rows[0].id;
-        if (promote) {
-            await client.query(
-                `UPDATE current_state
-                 SET report_run_id = $1
-                 WHERE id
-                   AND (report_run_id IS NULL
-                        OR (SELECT started_at FROM runs WHERE runs.id = current_state.report_run_id) <= $2)`,
-                [id, run.startedAt],
-            );
+        const id = await insertRun(client, run);
+        if (id === null) {
+            const existing = await client.query<{ id: string }>('SELECT id FROM runs WHERE pod_name = $1', [run.podName]);
+            if (!existing.rows[0]) throw new Error('The run of this pod is neither new nor recorded');
+            return null;
         }
+        if (promote) await promoteReport(client, id, run.startedAt);
         return id;
     });
+}
+
+/** Clears a saved failure, for a refresh that had nothing to do. */
+export async function clearFailure(pool: Pool): Promise<void> {
+    await pool.query('UPDATE current_state SET last_error = NULL, last_error_at = NULL WHERE id');
 }
 
 /** The report of the current run, which only a real and successful run can be. */

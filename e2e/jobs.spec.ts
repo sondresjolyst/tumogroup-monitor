@@ -1,6 +1,6 @@
 // Runs the bundled jobs as the pod does, against Postgres and a fake GitHub.
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -99,21 +99,38 @@ test('token.mjs writes only the installation token, readable by the pod group', 
     expect(state.tokensCreated).toContain(42);
 });
 
-test('token.mjs fails with a short error when the app is not on the owner account', async () => {
+test('token.mjs logs a short reason, writes no file and exits 0 when the app is not on the owner account', async () => {
     const saved = state.installations;
     state.installations = [{ id: 1, account: { login: 'someone-else' } }];
+    const file = join(dir, 'token-2');
     try {
         const result = await runJob('job/token.mjs', {
             RENOVATE_GITHUB_CLIENT_ID: fakeClientId,
             RENOVATE_GITHUB_PRIVATE_KEY: fakeKey,
-            RENOVATE_TOKEN_FILE: join(dir, 'token-2'),
+            RENOVATE_TOKEN_FILE: file,
             GITHUB_API_URL: githubUrl,
         });
-        expect(result.code).not.toBe(0);
+        expect(result.code).toBe(0);
         expect(result.output.trim()).toBe('Could not create the token: The GitHub App is not installed for sondresjolyst.');
+        expect(existsSync(file)).toBe(false);
+        expect(readdirSync(dir).filter((name) => name.startsWith('token-2'))).toEqual([]);
     } finally {
         state.installations = saved;
     }
+});
+
+test('token.mjs exits 0 with a short reason when the key cannot be read', async () => {
+    const file = join(dir, 'token-3');
+    const result = await runJob('job/token.mjs', {
+        RENOVATE_GITHUB_CLIENT_ID: fakeClientId,
+        RENOVATE_GITHUB_PRIVATE_KEY: 'not-a-key-SECRET',
+        RENOVATE_TOKEN_FILE: file,
+        GITHUB_API_URL: githubUrl,
+    });
+    expect(result.code).toBe(0);
+    expect(result.output.trim()).toBe('Could not create the token: The GitHub App private key could not be read.');
+    expect(result.output).not.toContain('SECRET');
+    expect(existsSync(file)).toBe(false);
 });
 
 let currentRun: string;
@@ -129,7 +146,7 @@ test('a successful run is recorded and becomes the current report, without askin
     currentRun = result.run.id;
 });
 
-for (const code of [78, 124]) {
+for (const code of [78, 124, 137]) {
     test(`exit code ${code} from the Renovate container is recorded as a failure and keeps the current report`, async () => {
         const result = await ingest({ exitCode: `${code}\n` });
         expect(result.code).toBe(code);

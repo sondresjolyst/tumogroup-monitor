@@ -386,10 +386,33 @@ describe('runRows', () => {
             run({ id: 'run-2', startedAt: '2026-11-02T09:32:55Z', finishedAt: '2026-11-02T09:36:10Z', conclusion: 'failure', exitCode: 1 }),
             run({ id: 'run-3', dryRun: true, startedAt: '2026-11-02T10:00:00Z', finishedAt: '2026-11-02T10:01:00Z', conclusion: 'failure', reportError: 'bad' }),
         ], TEST_SCHEDULE)).toEqual([
-            { id: 'run-3', podName: 'renovate-1', dryRun: true, plannedSlot: '2026-11-02T02:15:00.000Z', startedAt: '2026-11-02T10:00:00.000Z', finishedAt: '2026-11-02T10:01:00.000Z', durationMs: 60000, conclusion: 'failure', reason: 'The report was not used. bad' },
-            { id: 'run-2', podName: 'renovate-1', dryRun: false, plannedSlot: '2026-11-02T02:15:00.000Z', startedAt: '2026-11-02T09:32:55.000Z', finishedAt: '2026-11-02T09:36:10.000Z', durationMs: 195000, conclusion: 'failure', reason: 'Renovate exited with code 1.' },
+            { id: 'run-3', podName: 'renovate-1', dryRun: true, plannedSlot: null, startedAt: '2026-11-02T10:00:00.000Z', finishedAt: '2026-11-02T10:01:00.000Z', durationMs: 60000, conclusion: 'failure', reason: 'The report was not used. bad' },
+            { id: 'run-2', podName: 'renovate-1', dryRun: false, plannedSlot: null, startedAt: '2026-11-02T09:32:55.000Z', finishedAt: '2026-11-02T09:36:10.000Z', durationMs: 195000, conclusion: 'failure', reason: 'Renovate exited with code 1.' },
             { id: 'run-1', podName: 'renovate-1', dryRun: false, plannedSlot: '2026-11-01T02:15:00.000Z', startedAt: '2026-11-01T02:20:00.000Z', finishedAt: '2026-11-01T02:25:00.000Z', durationMs: 300000, conclusion: 'success', reason: null },
         ]);
+    });
+});
+
+describe('runRows slot windows', () => {
+    const schedule = { crons: ['30 21-23 * * 0', '30 22 * * 1-6'], timeZone: 'Europe/Oslo' };
+    const slotOf = (overrides: Partial<RenovateRun>) => runRows([run(overrides)], schedule)[0].plannedSlot;
+
+    it('a dry run started Mon 21 Dec 21:08 Oslo has no planned slot', () => {
+        expect(slotOf({ dryRun: true, startedAt: '2026-12-21T20:08:00Z', finishedAt: '2026-12-21T20:14:00Z' })).toBeNull();
+    });
+
+    it('a dry run is not planned even when it starts on a slot', () => {
+        expect(slotOf({ dryRun: true, startedAt: '2026-12-21T21:31:00Z' })).toBeNull();
+    });
+
+    it('a real run started by hand outside any slot window has no planned slot', () => {
+        expect(slotOf({ startedAt: '2026-12-21T14:00:00Z', finishedAt: '2026-12-21T14:10:00Z' })).toBeNull();
+    });
+
+    it('a real run up to 15 minutes after a slot belongs to it, and not a second later', () => {
+        expect(slotOf({ startedAt: '2026-12-21T21:30:00Z' })).toBe('2026-12-21T21:30:00.000Z');
+        expect(slotOf({ startedAt: '2026-12-21T21:45:00Z' })).toBe('2026-12-21T21:30:00.000Z');
+        expect(slotOf({ startedAt: '2026-12-21T21:45:01Z' })).toBeNull();
     });
 });
 
@@ -397,11 +420,12 @@ describe('failureReason', () => {
     it.each([
         [{ conclusion: 'success', exitCode: 0, reportError: null }, null],
         [{ conclusion: 'failure', exitCode: 124, reportError: 'The run wrote no report.' }, 'Renovate timed out.'],
-        [{ conclusion: 'failure', exitCode: 78, reportError: 'The run wrote no report.' }, 'The Renovate token file was missing or empty.'],
+        [{ conclusion: 'failure', exitCode: 78, reportError: 'The run wrote no report.' }, 'Could not create the Renovate token.'],
+        [{ conclusion: 'failure', exitCode: 137, reportError: 'The run wrote no report.' }, 'Renovate was killed after the timeout or ran out of memory.'],
         [{ conclusion: 'failure', exitCode: 2, reportError: null }, 'Renovate exited with code 2.'],
         [{ conclusion: 'failure', exitCode: null, reportError: null }, 'The run left no exit code.'],
         [{ conclusion: 'failure', exitCode: 0, reportError: 'The report is not valid JSON.' }, 'The report was not used. The report is not valid JSON.'],
-        [{ conclusion: 'failure', exitCode: 0, reportError: null }, 'The run left no start or finish time.'],
+        [{ conclusion: 'failure', exitCode: 0, reportError: null }, 'The run left no valid start and finish time.'],
     ] as const)('%o reads as %j', (input, reason) => {
         expect(failureReason(input)).toBe(reason);
     });

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -109,6 +109,18 @@ describe('ingest', () => {
         expect(JSON.stringify(log.mock.calls)).not.toContain('hunter2');
     });
 
+    it('a start after the finish counts as a failure', async () => {
+        expect(await run(files({ startedAt: new Date('2026-11-01T20:42:00Z') }))).toBe(1);
+        expect(recorded[0].promote).toBe(false);
+        expect(recorded[0].run.conclusion).toBe('failure');
+    });
+
+    it('a second ingest of the same pod changes nothing and still exits with the run result', async () => {
+        store.recordRun = vi.fn(async () => null);
+        expect(await run(files())).toBe(0);
+        expect(JSON.stringify(log.mock.calls)).toContain('already recorded');
+    });
+
     it('exits 1 when the database cannot be migrated', async () => {
         store.applySchema = vi.fn(async () => {
             throw new Error('down');
@@ -152,6 +164,35 @@ describe('readRunFiles', () => {
             exitCode: null,
             report: { error: 'The report is not valid JSON.' },
         });
+    });
+
+    it.each(['2026-02-30T10:00:00Z', '2026-11-01T24:00:00Z', '2026-11-01T20:30:00.123Z', '2026-11-01 20:30:00Z', '2026-11-01T20:30:00+01:00'])(
+        'reads the time %s as unknown, because it is not what date -u writes or does not read back the same',
+        async (value) => {
+            writeFileSync(join(dir, 'started-at'), `${value}\n`);
+            expect((await readRunFiles(dir)).startedAt).toBeNull();
+        },
+    );
+
+    it('reads a report over 32 MiB as an error without reading it, and the run is recorded as failed', async () => {
+        const path = join(dir, 'report.json');
+        writeFileSync(path, '');
+        truncateSync(path, 32 * 1024 * 1024 + 1);
+        const read = await readRunFiles(dir);
+        expect(read.report).toEqual({ error: 'The report is larger than 32 MiB.' });
+        writeFileSync(join(dir, 'started-at'), '2026-11-01T20:30:00Z');
+        writeFileSync(join(dir, 'finished-at'), '2026-11-01T20:41:00Z');
+        writeFileSync(join(dir, 'exit-code'), '0');
+        expect(await run(await readRunFiles(dir))).toBe(1);
+        expect(recorded[0].run).toMatchObject({ conclusion: 'failure', report: null, reportError: 'The report is larger than 32 MiB.' });
+        expect(recorded[0].promote).toBe(false);
+    });
+
+    it('a report of exactly 32 MiB is read', async () => {
+        const path = join(dir, 'report.json');
+        writeFileSync(path, '');
+        truncateSync(path, 32 * 1024 * 1024);
+        expect((await readRunFiles(dir)).report).toEqual({ error: 'The report is not valid JSON.' });
     });
 
     it('reads an exit code over 255 as unknown', async () => {

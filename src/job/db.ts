@@ -1,6 +1,7 @@
 import { Pool } from 'pg';
 import {
     applySchema,
+    clearFailure,
     pruneRuns,
     readCurrentReport,
     recordRun,
@@ -14,9 +15,11 @@ export interface Store {
     applySchema(): Promise<void>;
     pruneRuns(): Promise<void>;
     readCurrentReport(): Promise<{ runId: string; raw: unknown } | null>;
-    recordRun(run: NewRun, promote: boolean): Promise<string>;
+    /** Null when a run of the same pod was already recorded. */
+    recordRun(run: NewRun, promote: boolean): Promise<string | null>;
     saveSuccess(model: PageModel, reportRunId: string, at: Date): Promise<boolean>;
     saveFailure(message: string, at: Date): Promise<void>;
+    clearFailure(): Promise<void>;
 }
 
 export function createStore(pool: Pool): Store {
@@ -27,6 +30,7 @@ export function createStore(pool: Pool): Store {
         recordRun: (run, promote) => recordRun(pool, run, promote),
         saveSuccess: (model, reportRunId, at) => saveSuccess(pool, model, reportRunId, at),
         saveFailure: (message, at) => saveFailure(pool, message, at),
+        clearFailure: () => clearFailure(pool),
     };
 }
 
