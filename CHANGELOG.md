@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/sondresjolyst/tumogroup-monitor/compare/v0.2.5...v0.3.0) (2026-12-21)
+
+
+### Features
+
+* **renovate:** record Renovate runs from the cluster pod instead of GitHub Actions ([#45](https://github.com/sondresjolyst/tumogroup-monitor/issues/45)) ([4cf27e1](https://github.com/sondresjolyst/tumogroup-monitor/commit/4cf27e1317e496e57a69cf5c3d7df0297866bfaa))
+
 ## [0.2.5](https://github.com/sondresjolyst/tumogroup-monitor/compare/v0.2.4...v0.2.5) (2026-12-20)
 
 
