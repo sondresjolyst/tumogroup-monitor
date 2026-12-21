@@ -1,40 +1,15 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createVerify, generateKeyPairSync } from 'node:crypto';
-import { zipSync, strToU8 } from 'fflate';
 
 const pair = generateKeyPairSync('rsa', { modulusLength: 2048 });
 export const fakeKey = pair.privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
 const publicKey = pair.publicKey;
 export const fakeAppId = '123';
+/** A GitHub App client ID, which GitHub also accepts as the issuer of the app JWT. */
+export const fakeClientId = 'Iv23liFakeClientId01';
 
 export const fakeToken = 'ghs_FakeInstallationToken0123456789abcdef';
-
-export interface FakeArtifact {
-    id: number;
-    name: string;
-    expired: boolean;
-    report?: unknown;
-    /** Zip entries by name, used instead of report. */
-    files?: Record<string, Uint8Array>;
-    /** A zip body sent as is. */
-    zipBytes?: Uint8Array;
-    /** Send the zip without a Content-Length header. */
-    chunked?: boolean;
-}
-
-export interface FakeRun {
-    id: number;
-    event: string;
-    status: string;
-    conclusion: string | null;
-    created_at: string;
-    run_started_at: string;
-    updated_at: string;
-    head_branch: string;
-    head_repository: { full_name: string };
-    artifacts: FakeArtifact[];
-}
 
 export interface FakeChecks {
     runs: Array<{ status: string; conclusion: string | null }>;
@@ -49,7 +24,10 @@ export interface FakeState {
     checksStatus: number;
     inflight: number;
     maxInflight: number;
-    runs: FakeRun[];
+    /** The installations GitHub lists for the app. */
+    installations: Array<{ id: number; account: { login: string } | null }>;
+    /** Installation tokens handed out, by installation id. */
+    tokensCreated: number[];
     prPages: unknown[][];
     graphqlStatus: number;
     graphqlErrors: unknown[] | null;
@@ -61,23 +39,7 @@ export interface FakeState {
 }
 
 export function newFakeState(): FakeState {
-    return { checks: {}, checkPageSize: 100, checkDelayMs: 0, checksStatus: 200, inflight: 0, maxInflight: 0, runs: [], prPages: [[]], graphqlStatus: 200, graphqlErrors: null, graphqlSearchNull: false, cursorOverride: undefined, issueCountOverride: null, hang: false, requests: [] };
-}
-
-export function fakeRun(id: number, artifacts: FakeArtifact[], overrides: Partial<FakeRun> = {}): FakeRun {
-    return {
-        id,
-        event: 'schedule',
-        status: 'completed',
-        conclusion: 'success',
-        created_at: '2026-11-01T02:00:00Z',
-        run_started_at: '2026-11-01T02:00:00Z',
-        updated_at: '2026-11-01T02:20:00Z',
-        head_branch: 'main',
-        head_repository: { full_name: 'sondresjolyst/si-renovate-config' },
-        artifacts,
-        ...overrides,
-    };
+    return { checks: {}, checkPageSize: 100, checkDelayMs: 0, checksStatus: 200, inflight: 0, maxInflight: 0, installations: [{ id: 1, account: { login: 'someone-else' } }, { id: 42, account: { login: 'sondresjolyst' } }], tokensCreated: [], prPages: [[]], graphqlStatus: 200, graphqlErrors: null, graphqlSearchNull: false, cursorOverride: undefined, issueCountOverride: null, hang: false, requests: [] };
 }
 
 export function fakePrNode(number: number, extra: Record<string, unknown> = {}) {
@@ -117,63 +79,24 @@ function authorized(req: IncomingMessage, pathname: string): boolean {
     const verifier = createVerify('RSA-SHA256').update(`${head}.${claims}`);
     if (!verifier.verify(publicKey, Buffer.from(signature, 'base64url'))) return false;
     const payload = JSON.parse(Buffer.from(claims, 'base64url').toString()) as { iss: string; exp: number };
-    return payload.iss === fakeAppId && payload.exp > Date.now() / 1000;
+    return (payload.iss === fakeAppId || payload.iss === fakeClientId) && payload.exp > Date.now() / 1000;
 }
-
-const repoPath = '/repos/sondresjolyst/si-renovate-config/actions';
 
 export async function startFakeGitHub(state: FakeState): Promise<{ url: string; server: Server }> {
     const server = createServer(async (req, res) => {
         const url = new URL(req.url ?? '/', 'http://localhost');
         state.requests.push(`${req.method} ${url.pathname}`);
         if (state.hang) return;
-        const isBlob = url.pathname.startsWith('/blob/');
-        if (!isBlob && !authorized(req, url.pathname)) return json(res, 401, { message: 'Bad credentials' });
-        const allArtifacts = state.runs.flatMap((run) => run.artifacts);
-        if (url.pathname === '/app/installations') {
-            return json(res, 200, [
-                { id: 1, account: { login: 'someone-else' } },
-                { id: 42, account: { login: 'sondresjolyst' } },
-            ]);
-        }
-        if (url.pathname === '/app/installations/42/access_tokens' && req.method === 'POST') {
+        if (!authorized(req, url.pathname)) return json(res, 401, { message: 'Bad credentials' });
+        if (url.pathname === '/app/installations') return json(res, 200, state.installations);
+        const tokenRoute = url.pathname.match(/^\/app\/installations\/(\d+)\/access_tokens$/);
+        if (tokenRoute && req.method === 'POST') {
+            const id = Number(tokenRoute[1]);
+            if (!state.installations.some((item) => item.id === id)) return json(res, 404, { message: 'not found' });
+            state.tokensCreated.push(id);
             return json(res, 201, { token: fakeToken });
         }
-        if (url.pathname === `${repoPath}/workflows/renovate.yml/runs`) {
-            return json(res, 200, {
-                workflow_runs: state.runs.map((run) => ({ ...run, artifacts: undefined })),
-            });
-        }
-        const artifactList = url.pathname.match(new RegExp(`^${repoPath}/runs/(\\d+)/artifacts$`));
-        if (artifactList) {
-            const run = state.runs.find((candidate) => candidate.id === Number(artifactList[1]));
-            return json(res, 200, {
-                artifacts: (run?.artifacts ?? []).map((artifact) => ({
-                    id: artifact.id,
-                    name: artifact.name,
-                    expired: artifact.expired,
-                })),
-            });
-        }
-        const artifactZip = url.pathname.match(new RegExp(`^${repoPath}/artifacts/(\\d+)/zip$`));
-        if (artifactZip) {
-            res.writeHead(302, { location: `http://${req.headers.host}/blob/${artifactZip[1]}` });
-            return res.end();
-        }
-        const blob = url.pathname.match(/^\/blob\/(\d+)$/);
-        if (blob) {
-            const artifact = allArtifacts.find((candidate) => candidate.id === Number(blob[1]));
-            const zip =
-                artifact?.zipBytes ??
-                zipSync(artifact?.files ?? { 'report.json': strToU8(JSON.stringify(artifact?.report ?? {})) });
-            res.writeHead(200, { 'content-type': 'application/zip' });
-            if (artifact?.chunked) {
-                res.write(Buffer.from(zip));
-                return res.end();
-            }
-            return res.end(Buffer.from(zip));
-        }
-        const checkRoute = url.pathname.match(/^\/repos\/example-org\/app-one\/commits\/([^/]+)\/(check-runs|status)$/);
+        const checkRoute = url.pathname.match(/^\/repos\/example-org\/[a-z-]+\/commits\/([^/]+)\/(check-runs|status)$/);
         if (checkRoute) {
             state.inflight++;
             state.maxInflight = Math.max(state.maxInflight, state.inflight);

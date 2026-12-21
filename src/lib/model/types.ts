@@ -1,7 +1,5 @@
 /** Raise this when the shape of PageModel changes, so the page does not read a stored model of the old shape. */
-export const MODEL_VERSION = 1;
-
-export const MAIN_BRANCH = 'main';
+export const MODEL_VERSION = 2;
 
 export type ChecksState = 'failing' | 'pending' | 'passing' | 'none';
 
@@ -19,13 +17,18 @@ export interface RenovatePr {
     labels: string[];
 }
 
-export interface WorkflowRun {
-    id: number;
-    event: string;
-    headBranch: string | null;
+export type RunConclusion = 'success' | 'failure';
+
+/** One Renovate run in the cluster, as the ingest job recorded it. The report itself is not read by the page. */
+export interface RenovateRun {
+    id: string;
+    podName: string;
+    dryRun: boolean;
     startedAt: string;
-    updatedAt: string;
-    conclusion: string | null;
+    finishedAt: string;
+    exitCode: number | null;
+    conclusion: RunConclusion;
+    reportError: string | null;
 }
 
 export interface PrRow {
@@ -52,8 +55,12 @@ export interface UpdateRow {
     releaseTimestamp: string | null;
     cooldownEnd: string | null;
     daysLeft: number | null;
+    /** Set by the page from the schedule, because the schedule is a page setting. */
     expectedPr: string;
 }
+
+/** An update row as the job stores it, before the page adds the expected PR time. */
+export type StoredUpdateRow = Omit<UpdateRow, 'expectedPr'>;
 
 export type ProblemKind = 'abandoned' | 'deprecated' | 'repo' | 'disabled' | 'report';
 
@@ -65,13 +72,16 @@ export interface ProblemRow {
 }
 
 export interface RunRow {
-    id: number;
-    event: string;
-    headBranch: string | null;
+    id: string;
+    podName: string;
+    dryRun: boolean;
     plannedSlot: string | null;
     startedAt: string;
+    finishedAt: string;
     durationMs: number;
-    conclusion: string | null;
+    conclusion: RunConclusion;
+    /** Why the run failed, null when it succeeded. */
+    reason: string | null;
 }
 
 export type WarningKind = 'no-sunday-run' | 'late-sunday-run' | 'failed-sunday-run';
@@ -94,9 +104,8 @@ export interface PageModel {
     modelVersion: number;
     counts: Counts;
     needsApproval: PrRow[];
-    cooldown: UpdateRow[];
-    waiting: UpdateRow[];
+    cooldown: StoredUpdateRow[];
+    waiting: StoredUpdateRow[];
     otherPrs: PrRow[];
     problems: ProblemRow[];
-    warnings: Warning[];
 }

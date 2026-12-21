@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import type { PageModel } from '@/lib/model/types';
+import type { PageModel, UpdateRow } from '@/lib/model/types';
 import { Cooldown } from './Cooldown';
 import { NO_FILTER, isFiltering, matchesCooldown, matchesPr, matchesProblem, matchesUpdate } from './filter';
 import { Filters } from './Filters';
@@ -10,7 +10,7 @@ import { OtherPrs } from './OtherPrs';
 import { Problems } from './Problems';
 import { WaitingForSunday } from './WaitingForSunday';
 
-export type BoardRows = Pick<PageModel, 'needsApproval' | 'cooldown' | 'waiting' | 'otherPrs' | 'problems'>;
+export type BoardRows = Pick<PageModel, 'needsApproval' | 'otherPrs' | 'problems'> & { cooldown: UpdateRow[]; waiting: UpdateRow[] };
 
 function repoList({ needsApproval, cooldown, waiting, otherPrs, problems }: BoardRows): string[] {
     const repos = new Set<string>();

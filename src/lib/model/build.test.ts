@@ -1,21 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import fixture from './fixtures/report.json';
 import { parseReport } from '../report/schema';
-import { buildModel, runRows } from './build';
-import { MODEL_VERSION, type RenovatePr, type WorkflowRun } from './types';
+import { TEST_SCHEDULE } from '../test-schedule';
+import { buildModel, failureReason, runRows, scheduleWarnings, withExpectedPr } from './build';
+import { MODEL_VERSION, type RenovatePr, type RenovateRun } from './types';
 
 const report = parseReport(fixture);
 const now = new Date('2026-11-02T17:00:00Z');
 const NEXT_SUNDAY = '2026-11-08T02:15:00.000Z';
 const SUNDAY_AFTER = '2026-11-15T02:15:00.000Z';
 
-const run = (overrides: Partial<WorkflowRun> = {}): WorkflowRun => ({
-    id: 1,
-    event: 'schedule',
-    headBranch: 'main',
+const run = (overrides: Partial<RenovateRun> = {}): RenovateRun => ({
+    id: 'run-1',
+    podName: 'renovate-1',
+    dryRun: false,
     startedAt: '2026-11-01T02:20:00Z',
-    updatedAt: '2026-11-01T02:25:00Z',
+    finishedAt: '2026-11-01T02:25:00Z',
+    exitCode: 0,
     conclusion: 'success',
+    reportError: null,
     ...overrides,
 });
 
@@ -35,9 +38,13 @@ const pr = (overrides: Partial<RenovatePr> = {}): RenovatePr => ({
 const AUTOMERGE_BODY = 'Schedule text\n\n\u{1F6A6} **Automerge**: Enabled.\n\n♻ **Rebasing**: Whenever PR becomes conflicted';
 const MANUAL_BODY = '\u{1F6A6} **Automerge**: Disabled by config. Please merge this manually once you are satisfied.';
 
-const OLD_RUN = run({ id: 9, startedAt: '2026-10-30T02:20:00Z', updatedAt: '2026-10-30T02:25:00Z' });
+const OLD_RUN = run({ id: 'run-9', startedAt: '2026-10-30T02:20:00Z', finishedAt: '2026-10-30T02:25:00Z' });
 
-const build = (prs: RenovatePr[] = [], runs: WorkflowRun[] = [run()]) => buildModel(report, prs, runs, now);
+const build = (prs: RenovatePr[] = []) => {
+    const model = buildModel(report, prs, now);
+    return { ...model, cooldown: withExpectedPr(model.cooldown, TEST_SCHEDULE, now), waiting: withExpectedPr(model.waiting, TEST_SCHEDULE, now) };
+};
+const warnings = (runs: RenovateRun[]) => scheduleWarnings(runs, TEST_SCHEDULE, now);
 const row = <T extends { dep: string; repo: string }>(rows: T[], repo: string, dep: string) =>
     rows.find((candidate) => candidate.repo === `example-org/${repo}` && candidate.dep === dep);
 
@@ -142,18 +149,18 @@ describe('buildModel branch results', () => {
         });
 
     it.each(['pr-created', 'pr-edited', 'done', 'automerged', 'already-existed'])('a branch with result %s and no open PR is not waiting', (result) => {
-        const model = buildModel(branchReport(result), [], [run()], now);
+        const model = buildModel(branchReport(result), [], now);
         expect(model.waiting).toEqual([]);
         expect(model.counts.waiting).toBe(0);
     });
 
     it.each(['not-scheduled', 'pending', 'not-allowed', undefined])('a branch with result %s and no open PR is waiting', (result) => {
-        expect(buildModel(branchReport(result), [], [run()], now).waiting).toHaveLength(1);
+        expect(buildModel(branchReport(result), [], now).waiting).toHaveLength(1);
     });
 
     it('a pending update on a branch that already has its PR stays in cooldown', () => {
         const pending = { ...OLD_UPDATE, releaseTimestamp: '2026-11-01T00:00:00Z', pendingChecks: true };
-        const model = buildModel(branchReport('done', [pending]), [], [run()], now);
+        const model = buildModel(branchReport('done', [pending]), [], now);
         expect(model.cooldown).toHaveLength(1);
         expect(model.waiting).toEqual([]);
     });
@@ -250,18 +257,18 @@ describe('buildModel robustness', () => {
         const raw = structuredClone(fixture) as unknown as { repositories: Record<string, { packageFiles: { npm: { deps: { updates: Record<string, unknown>[] }[] }[] } }> };
         const deps = raw.repositories['example-org/app-one'].packageFiles.npm[0].deps;
         for (const dep of deps) for (const update of dep.updates) delete update.branchName;
-        const model = buildModel(parseReport(raw), [], [run()], now);
-        const apex = row(model.cooldown, 'app-one', 'apexcharts');
-        expect(apex?.expectedPr).toBe(NEXT_SUNDAY);
+        const model = buildModel(parseReport(raw), [], now);
+        const cooldown = withExpectedPr(model.cooldown, TEST_SCHEDULE, now);
+        expect(row(cooldown, 'app-one', 'apexcharts')?.expectedPr).toBe(NEXT_SUNDAY);
         expect(row(model.waiting, 'app-one', 'fluxcd/flux2')).toBeDefined();
-        expect(row(model.cooldown, 'app-one', 'typescript')?.expectedPr).toBe(NEXT_SUNDAY);
+        expect(row(cooldown, 'app-one', 'typescript')?.expectedPr).toBe(NEXT_SUNDAY);
     });
 
     it('an update inside the cooldown window without pendingChecks goes to waiting', () => {
         const raw = structuredClone(fixture) as unknown as { repositories: Record<string, { packageFiles: { npm: { deps: { depName: string; updates: Record<string, unknown>[] }[] }[] } }> };
         const apex = raw.repositories['example-org/app-one'].packageFiles.npm[0].deps.find((dep) => dep.depName === 'apexcharts');
         delete apex?.updates[0].pendingChecks;
-        const model = buildModel(parseReport(raw), [], [run()], now);
+        const model = buildModel(parseReport(raw), [], now);
         expect(row(model.waiting, 'app-one', 'apexcharts')?.daysLeft).toBeNull();
         expect(row(model.cooldown, 'app-one', 'apexcharts')).toBeUndefined();
     });
@@ -270,7 +277,7 @@ describe('buildModel robustness', () => {
         const raw = structuredClone(fixture) as unknown as { repositories: Record<string, { packageFiles: { npm: { deps: { depName: string; updates: Record<string, unknown>[] }[] }[] } }> };
         const flux = raw.repositories['example-org/app-one'].packageFiles.npm[0].deps.find((dep) => dep.depName === 'fluxcd/flux2');
         delete flux?.updates[0].updateType;
-        const model = buildModel(parseReport(raw), [], [run()], now);
+        const model = buildModel(parseReport(raw), [], now);
         expect(row(model.waiting, 'app-one', 'fluxcd/flux2')?.updateType).toBe('unknown');
     });
 });
@@ -310,84 +317,138 @@ describe('buildModel problems and counts', () => {
     });
 });
 
-describe('buildModel runs and warnings', () => {
-    it('warning when no schedule run started on the last Oslo Sunday', () => {
-        const model = build([], [OLD_RUN, run({ id: 2, startedAt: '2026-11-02T09:32:55Z', updatedAt: '2026-11-02T09:40:00Z' })]);
-        expect(model.warnings.map((w) => w.kind)).toEqual(['no-sunday-run']);
+describe('schedule warnings', () => {
+    const kinds = (runs: RenovateRun[]) => warnings(runs).map((w) => w.kind);
+    const MONDAY_RUN = run({ id: 'run-2', startedAt: '2026-11-02T09:32:55Z', finishedAt: '2026-11-02T09:40:00Z' });
+
+    it('warning when no run started on the last Oslo Sunday', () => {
+        expect(kinds([OLD_RUN, MONDAY_RUN])).toEqual(['no-sunday-run']);
+        expect(warnings([OLD_RUN, MONDAY_RUN])[0].message).toBe('No run started on Sunday 1 Nov 2026.');
     });
 
-    it('warning when a Sunday schedule run started after that Sunday ended', () => {
-        const model = build([], [OLD_RUN, run({ startedAt: '2026-11-01T23:30:00Z', updatedAt: '2026-11-01T23:40:00Z' })]);
-        expect(model.warnings.map((w) => w.kind)).toEqual(['late-sunday-run']);
+    it('warning when the run for a Sunday slot started after that Sunday ended', () => {
+        expect(kinds([OLD_RUN, run({ startedAt: '2026-11-01T23:30:00Z', finishedAt: '2026-11-01T23:40:00Z' })])).toEqual(['late-sunday-run']);
     });
 
-    it('a manual run on Sunday does not count as the schedule run', () => {
-        const model = build([], [OLD_RUN, run({ event: 'workflow_dispatch' })]);
-        expect(model.warnings.map((w) => w.kind)).toEqual(['no-sunday-run']);
+    it('a run after midnight counts for a slot by its start time, whatever started it', () => {
+        // The last Sunday slot is 05:15 Oslo and the next slot is Monday 03:15, so 00:30 Monday belongs to Sunday.
+        expect(kinds([OLD_RUN, run({ startedAt: '2026-11-01T23:30:00Z' })])).toEqual(['late-sunday-run']);
+        // From the Monday slot on, a run belongs to Monday, so Sunday had no run.
+        expect(kinds([OLD_RUN, run({ startedAt: '2026-11-02T02:20:00Z' })])).toEqual(['no-sunday-run']);
+    });
+
+    it('a run started by hand on Sunday counts, because it cannot be told apart from a planned one', () => {
+        expect(kinds([OLD_RUN, run({ startedAt: '2026-11-01T12:00:00Z' })])).toEqual([]);
+    });
+
+    it('a dry run on Sunday does not count as the Sunday run', () => {
+        expect(kinds([OLD_RUN, run({ dryRun: true })])).toEqual(['no-sunday-run']);
     });
 
     it('no warning without any runs', () => {
-        expect(build([], []).warnings).toEqual([]);
+        expect(warnings([])).toEqual([]);
     });
 
     it('no warning when the run history does not reach back to the last Sunday', () => {
-        const model = build([], [run({ id: 2, startedAt: '2026-11-02T09:32:55Z', updatedAt: '2026-11-02T09:40:00Z' })]);
-        expect(model.warnings).toEqual([]);
+        expect(warnings([MONDAY_RUN])).toEqual([]);
     });
 
     it('no warning for a run 7h 17m late on a Monday', () => {
-        const model = build([], [
-            run({ id: 1 }),
-            run({ id: 2, startedAt: '2026-11-02T09:32:55Z', updatedAt: '2026-11-02T09:40:00Z' }),
-        ]);
-        expect(model.warnings).toEqual([]);
+        expect(warnings([run(), MONDAY_RUN])).toEqual([]);
     });
 
-    it('run rows show planned slot, actual start, duration, conclusion. Manual runs have no planned slot', () => {
+    it('warns when the only run on the last Oslo Sunday failed', () => {
+        expect(kinds([OLD_RUN, run({ conclusion: 'failure', exitCode: 1 })])).toEqual(['failed-sunday-run']);
+        expect(warnings([OLD_RUN, run({ conclusion: 'failure' })])[0].message).toBe('No run succeeded on Sunday 1 Nov 2026.');
+    });
+
+    it('does not warn when one run on that Sunday succeeded after another failed', () => {
+        expect(warnings([OLD_RUN, run({ id: 'run-2', conclusion: 'failure' }), run({ id: 'run-3', startedAt: '2026-11-01T03:20:00Z' })])).toEqual([]);
+    });
+
+    it('a successful dry run does not make up for a failed run', () => {
+        expect(kinds([OLD_RUN, run({ id: 'run-2', conclusion: 'failure' }), run({ id: 'run-3', dryRun: true })])).toEqual(['failed-sunday-run']);
+    });
+
+    it('uses the time zone of the schedule for the day', () => {
+        const utc = { ...TEST_SCHEDULE, timeZone: 'UTC' };
+        // 23:30 UTC on Saturday is 00:30 Sunday in Oslo, but still Saturday in UTC.
+        const saturdayUtc = run({ startedAt: '2026-10-31T23:30:00Z' });
+        expect(scheduleWarnings([OLD_RUN, saturdayUtc], TEST_SCHEDULE, now)).toEqual([]);
+        expect(scheduleWarnings([OLD_RUN, saturdayUtc], utc, now).map((w) => w.kind)).toEqual(['no-sunday-run']);
+    });
+});
+
+describe('runRows', () => {
+    it('show planned slot, actual start, duration and conclusion, newest first', () => {
         expect(runRows([
-            run({ id: 1 }),
-            run({ id: 2, startedAt: '2026-11-02T09:32:55Z', updatedAt: '2026-11-02T09:36:10Z', conclusion: 'failure' }),
-            run({ id: 3, event: 'workflow_dispatch', headBranch: 'example/test-branch', startedAt: '2026-11-02T10:00:00Z', updatedAt: '2026-11-02T10:01:00Z', conclusion: null }),
-        ])).toEqual([
-            { id: 3, event: 'workflow_dispatch', headBranch: 'example/test-branch', plannedSlot: null, startedAt: '2026-11-02T10:00:00.000Z', durationMs: 60000, conclusion: null },
-            { id: 2, event: 'schedule', headBranch: 'main', plannedSlot: '2026-11-02T02:15:00.000Z', startedAt: '2026-11-02T09:32:55.000Z', durationMs: 195000, conclusion: 'failure' },
-            { id: 1, event: 'schedule', headBranch: 'main', plannedSlot: '2026-11-01T02:15:00.000Z', startedAt: '2026-11-01T02:20:00.000Z', durationMs: 300000, conclusion: 'success' },
+            run(),
+            run({ id: 'run-2', startedAt: '2026-11-02T09:32:55Z', finishedAt: '2026-11-02T09:36:10Z', conclusion: 'failure', exitCode: 1 }),
+            run({ id: 'run-3', dryRun: true, startedAt: '2026-11-02T10:00:00Z', finishedAt: '2026-11-02T10:01:00Z', conclusion: 'failure', reportError: 'bad' }),
+        ], TEST_SCHEDULE)).toEqual([
+            { id: 'run-3', podName: 'renovate-1', dryRun: true, plannedSlot: null, startedAt: '2026-11-02T10:00:00.000Z', finishedAt: '2026-11-02T10:01:00.000Z', durationMs: 60000, conclusion: 'failure', reason: 'The report was not used. bad' },
+            { id: 'run-2', podName: 'renovate-1', dryRun: false, plannedSlot: null, startedAt: '2026-11-02T09:32:55.000Z', finishedAt: '2026-11-02T09:36:10.000Z', durationMs: 195000, conclusion: 'failure', reason: 'Renovate exited with code 1.' },
+            { id: 'run-1', podName: 'renovate-1', dryRun: false, plannedSlot: '2026-11-01T02:15:00.000Z', startedAt: '2026-11-01T02:20:00.000Z', finishedAt: '2026-11-01T02:25:00.000Z', durationMs: 300000, conclusion: 'success', reason: null },
         ]);
     });
+});
 
-    it('the model carries its version', () => {
-        expect(build().modelVersion).toBe(MODEL_VERSION);
+describe('runRows slot windows', () => {
+    const schedule = { crons: ['30 21-23 * * 0', '30 22 * * 1-6'], timeZone: 'Europe/Oslo' };
+    const slotOf = (overrides: Partial<RenovateRun>) => runRows([run(overrides)], schedule)[0].plannedSlot;
+
+    it('a dry run started Mon 21 Dec 21:08 Oslo has no planned slot', () => {
+        expect(slotOf({ dryRun: true, startedAt: '2026-12-21T20:08:00Z', finishedAt: '2026-12-21T20:14:00Z' })).toBeNull();
     });
 
-    it('the stored model holds no run history, because the page reads runs from their own table', () => {
-        expect(build()).not.toHaveProperty('runs');
-        expect(build()).not.toHaveProperty('latestRunAt');
+    it('a dry run is not planned even when it starts on a slot', () => {
+        expect(slotOf({ dryRun: true, startedAt: '2026-12-21T21:31:00Z' })).toBeNull();
     });
 
-    it('warns when the only scheduled run on the last Oslo Sunday failed', () => {
-        const model = build([], [OLD_RUN, run({ conclusion: 'failure' })]);
-        expect(model.warnings.map((w) => w.kind)).toEqual(['failed-sunday-run']);
-        expect(model.warnings[0].message).toBe('No scheduled run succeeded on Sunday 1 Nov 2026.');
+    it('a real run started by hand outside any slot window has no planned slot', () => {
+        expect(slotOf({ startedAt: '2026-12-21T14:00:00Z', finishedAt: '2026-12-21T14:10:00Z' })).toBeNull();
     });
 
-    it('warns when no scheduled run on that Sunday concluded success', () => {
-        const model = build([], [OLD_RUN, run({ id: 2, conclusion: 'cancelled' }), run({ id: 3, startedAt: '2026-11-01T03:20:00Z', conclusion: null })]);
-        expect(model.warnings.map((w) => w.kind)).toEqual(['failed-sunday-run']);
+    it('a real run up to 15 minutes after a slot belongs to it, and not a second later', () => {
+        expect(slotOf({ startedAt: '2026-12-21T21:30:00Z' })).toBe('2026-12-21T21:30:00.000Z');
+        expect(slotOf({ startedAt: '2026-12-21T21:45:00Z' })).toBe('2026-12-21T21:30:00.000Z');
+        expect(slotOf({ startedAt: '2026-12-21T21:45:01Z' })).toBeNull();
+    });
+});
+
+describe('failureReason', () => {
+    it.each([
+        [{ conclusion: 'success', exitCode: 0, reportError: null }, null],
+        [{ conclusion: 'failure', exitCode: 124, reportError: 'The run wrote no report.' }, 'Renovate timed out.'],
+        [{ conclusion: 'failure', exitCode: 78, reportError: 'The run wrote no report.' }, 'Could not create the Renovate token.'],
+        [{ conclusion: 'failure', exitCode: 137, reportError: 'The run wrote no report.' }, 'Renovate was killed after the timeout or ran out of memory.'],
+        [{ conclusion: 'failure', exitCode: 2, reportError: null }, 'Renovate exited with code 2.'],
+        [{ conclusion: 'failure', exitCode: null, reportError: null }, 'The run left no exit code.'],
+        [{ conclusion: 'failure', exitCode: 0, reportError: 'The report is not valid JSON.' }, 'The report was not used. The report is not valid JSON.'],
+        [{ conclusion: 'failure', exitCode: 0, reportError: null }, 'The run left no valid start and finish time.'],
+    ] as const)('%o reads as %j', (input, reason) => {
+        expect(failureReason(input)).toBe(reason);
+    });
+});
+
+describe('the stored model', () => {
+    it('carries its version', () => {
+        expect(buildModel(report, [], now).modelVersion).toBe(MODEL_VERSION);
     });
 
-    it('does not warn when one scheduled run on that Sunday succeeded after another failed', () => {
-        const model = build([], [OLD_RUN, run({ id: 2, conclusion: 'failure' }), run({ id: 3, startedAt: '2026-11-01T03:20:00Z' })]);
-        expect(model.warnings).toEqual([]);
+    it('holds no run history, warnings or expected times, because the page works those out', () => {
+        const model = buildModel(report, [], now);
+        expect(model).not.toHaveProperty('runs');
+        expect(model).not.toHaveProperty('warnings');
+        expect([...model.cooldown, ...model.waiting].filter((row) => 'expectedPr' in row)).toEqual([]);
     });
+});
 
-    it('a successful manual run does not make up for a failed scheduled run', () => {
-        const model = build([], [OLD_RUN, run({ id: 2, conclusion: 'failure' }), run({ id: 3, event: 'workflow_dispatch' })]);
-        expect(model.warnings.map((w) => w.kind)).toEqual(['failed-sunday-run']);
-    });
-
-    it('a failed run gives no warning when the history does not reach back to before that Sunday', () => {
-        const model = build([], [run({ conclusion: 'failure' }), run({ id: 2, startedAt: '2026-11-02T09:32:55Z', updatedAt: '2026-11-02T09:40:00Z' })]);
-        expect(model.warnings).toEqual([]);
+describe('withExpectedPr', () => {
+    it('moves on with the clock, so an old model never shows a time in the past', () => {
+        const stored = buildModel(report, [], now);
+        const rows = withExpectedPr(stored.waiting, TEST_SCHEDULE, new Date('2026-11-09T12:00:00Z'));
+        expect(new Set(rows.map((r) => r.expectedPr))).toEqual(new Set(['2026-11-15T02:15:00.000Z']));
     });
 });
 
@@ -429,7 +490,6 @@ describe('buildModel digest updates and expected problems', () => {
         const model = buildModel(
             digestReport({ currentVersionTimestamp: '2026-11-01T18:54:48.000Z' }, {}),
             [],
-            [run()],
             now,
         );
         expect(model.cooldown).toHaveLength(1);
@@ -439,7 +499,7 @@ describe('buildModel digest updates and expected problems', () => {
     });
 
     it('digest update with pending checks and no date waits with the No release date tag', () => {
-        const model = buildModel(digestReport({}, {}), [], [run()], now);
+        const model = buildModel(digestReport({}, {}), [], now);
         expect(model.cooldown).toHaveLength(0);
         expect(model.waiting).toHaveLength(1);
         expect(model.waiting[0].tags).toEqual(['No release date']);
@@ -460,7 +520,7 @@ describe('buildModel digest updates and expected problems', () => {
                 },
             },
         });
-        const model = buildModel(withProblems, [], [run()], now);
+        const model = buildModel(withProblems, [], now);
         expect(model.problems.map((problem) => problem.message)).toEqual(['Something else broke']);
         expect(model.counts.problems).toBe(1);
     });

@@ -1,6 +1,6 @@
 import 'server-only';
 import { Pool } from 'pg';
-import type { WorkflowRun } from '@/lib/model/types';
+import type { RenovateRun } from '@/lib/model/types';
 import { readPageState, type LatestState } from './store';
 
 /** More than the page shows, so the report's run is found in the list when the report is recent. */
@@ -24,7 +24,7 @@ function getPool(): Pool {
 
 export interface PageData {
     state: LatestState | null;
-    runs: WorkflowRun[];
+    runs: RenovateRun[];
 }
 
 /** Returns a null state when the database cannot be read. Error text can hold a connection string, so it is not logged. */

@@ -2,51 +2,49 @@ import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { GitHubError, type GitHubClient } from '@/lib/github/client';
 import { fakeKey, fakeToken } from '@/lib/github/fake-github';
-import type { PageModel, RenovatePr, WorkflowRun } from '@/lib/model/types';
+import type { PageModel, RenovatePr } from '@/lib/model/types';
 import { main, refresh, runJob, type RefreshDeps } from './refresh';
 
 const report = JSON.parse(readFileSync(new URL('../lib/model/fixtures/report.json', import.meta.url), 'utf8'));
 const now = new Date('2026-11-02T10:00:00Z');
-
-const runs: WorkflowRun[] = [
-    { id: 5, event: 'schedule', headBranch: 'main', startedAt: '2026-11-01T02:00:00Z', updatedAt: '2026-11-01T02:20:00Z', conclusion: 'success' },
-];
+const RUN_ID = '00000000-0000-4000-8000-000000000005';
 
 const oldModel = { counts: { needsApproval: 99 } } as unknown as PageModel;
 
-let saved: { model: PageModel | null; error: string | null; savedRuns: WorkflowRun[] };
+let saved: { model: PageModel | null; error: string | null };
 let calls: string[];
 let client: GitHubClient;
 let deps: RefreshDeps;
 
 beforeEach(() => {
-    saved = { model: oldModel, error: null, savedRuns: [] };
+    saved = { model: oldModel, error: null };
     calls = [];
     client = {
-        listRuns: vi.fn(async () => runs),
-        downloadLatestReport: vi.fn(async () => ({ runId: 5, raw: report as unknown })),
         listOpenRenovatePrs: vi.fn(async (): Promise<RenovatePr[]> => []),
     };
     deps = {
         client,
         store: {
             applySchema: vi.fn(async () => void calls.push('applySchema')),
-            upsertRuns: vi.fn(async (list: WorkflowRun[]) => {
-                calls.push('upsertRuns');
-                saved.savedRuns = list;
+            pruneRuns: vi.fn(async () => void calls.push('pruneRuns')),
+            readCurrentReport: vi.fn(async () => {
+                calls.push('readCurrentReport');
+                return { runId: RUN_ID, raw: report as unknown };
             }),
-            readRuns: vi.fn(async () => {
-                calls.push('readRuns');
-                return saved.savedRuns;
-            }),
+            recordRun: vi.fn(async () => 'unused'),
             saveSuccess: vi.fn(async (model: PageModel) => {
                 calls.push('saveSuccess');
                 saved.model = model;
                 saved.error = null;
+                return true;
             }),
             saveFailure: vi.fn(async (message: string) => {
                 calls.push('saveFailure');
                 saved.error = message;
+            }),
+            clearFailure: vi.fn(async () => {
+                calls.push('clearFailure');
+                saved.error = null;
             }),
         },
         log: vi.fn(),
@@ -54,28 +52,31 @@ beforeEach(() => {
 });
 
 describe('refresh', () => {
-    it('saves schema, runs, then a model built from stored runs', async () => {
+    it('migrates, prunes, then saves a model built from the current report', async () => {
         await refresh(deps, now);
-        expect(calls).toEqual(['applySchema', 'upsertRuns', 'readRuns', 'saveSuccess']);
-        expect(deps.store.readRuns).toHaveBeenCalledWith(expect.any(Number));
-        expect(vi.mocked(deps.store.readRuns).mock.calls[0][0]).toBeGreaterThanOrEqual(90);
-        expect(deps.store.saveSuccess).toHaveBeenCalledWith(expect.anything(), 5, now);
+        expect(calls).toEqual(['applySchema', 'pruneRuns', 'readCurrentReport', 'saveSuccess']);
+        expect(deps.store.saveSuccess).toHaveBeenCalledWith(expect.anything(), RUN_ID, now);
         expect(saved.model).not.toBe(oldModel);
+        expect(saved.model).not.toHaveProperty('warnings');
     });
 
-    it('malformed report calls saveFailure with the failing path and keeps the old model', async () => {
-        client.downloadLatestReport = vi.fn(async () => ({ runId: 5, raw: { problems: [], repositories: { 'a/b': { status: 3 } } } }));
+    it('does nothing and clears an old failure before any run has stored a report', async () => {
+        deps.store.readCurrentReport = vi.fn(async () => null);
+        saved.error = 'An old failure.';
+        await refresh(deps, now);
+        expect(saved.error).toBeNull();
+        expect(calls).toContain('clearFailure');
+        expect(deps.store.saveSuccess).not.toHaveBeenCalled();
+        expect(deps.store.saveFailure).not.toHaveBeenCalled();
+        expect(client.listOpenRenovatePrs).not.toHaveBeenCalled();
+    });
+
+    it('a stored report of a changed format calls saveFailure with the failing path and keeps the old model', async () => {
+        deps.store.readCurrentReport = vi.fn(async () => ({ runId: RUN_ID, raw: { problems: [], repositories: { 'a/b': { status: 3 } } } }));
         await expect(refresh(deps, now)).rejects.toThrow();
         expect(saved.error).toContain('repositories.a/b.status');
         expect(saved.model).toBe(oldModel);
         expect(deps.store.saveSuccess).not.toHaveBeenCalled();
-    });
-
-    it('no report artifact at all calls saveFailure', async () => {
-        client.downloadLatestReport = vi.fn(async () => null);
-        await expect(refresh(deps, now)).rejects.toThrow();
-        expect(saved.error).toMatch(/No Renovate report/);
-        expect(saved.model).toBe(oldModel);
     });
 
     it('GitHub 500 on PR search calls saveFailure and leaves the model unchanged', async () => {
@@ -87,11 +88,11 @@ describe('refresh', () => {
         expect(saved.model).toBe(oldModel);
     });
 
-    it('run history is saved even when the report fails', async () => {
-        client.downloadLatestReport = vi.fn(async () => null);
-        await expect(refresh(deps, now)).rejects.toThrow();
-        expect(saved.savedRuns).toEqual(runs);
-        expect(calls.indexOf('upsertRuns')).toBeLessThan(calls.indexOf('saveFailure'));
+    it('a model that lost the race to a newer report is not an error', async () => {
+        deps.store.saveSuccess = vi.fn(async () => false);
+        await refresh(deps, now);
+        expect(deps.store.saveFailure).not.toHaveBeenCalled();
+        expect(JSON.stringify(vi.mocked(deps.log!).mock.calls)).toContain('newer report');
     });
 
     it('error messages and logs never contain the private key or a token', async () => {
@@ -112,12 +113,16 @@ describe('refresh', () => {
 describe('runJob', () => {
     it('returns 0 on success and 1 on failure', async () => {
         expect(await runJob(deps, now)).toBe(0);
-        client.downloadLatestReport = vi.fn(async () => null);
+        client.listOpenRenovatePrs = vi.fn(async () => {
+            throw new GitHubError('boom');
+        });
         expect(await runJob(deps, now)).toBe(1);
     });
 
     it('returns 1 when saving the failure also fails', async () => {
-        client.downloadLatestReport = vi.fn(async () => null);
+        client.listOpenRenovatePrs = vi.fn(async () => {
+            throw new GitHubError('boom');
+        });
         deps.store.saveFailure = vi.fn(async () => {
             throw new Error('db down');
         });
@@ -132,7 +137,7 @@ describe('diagnosis and setup', () => {
         const error = Object.assign(new Error('password authentication failed for postgres://app:hunter2@db.example:5432/x'), {
             code: '28P01',
         });
-        deps.store.upsertRuns = vi.fn(async () => {
+        deps.store.pruneRuns = vi.fn(async () => {
             throw error;
         });
         await expect(refresh(deps, now)).rejects.toThrow();
@@ -143,7 +148,7 @@ describe('diagnosis and setup', () => {
     });
 
     it('logs the cause code of a failed fetch', async () => {
-        client.listRuns = vi.fn(async () => {
+        client.listOpenRenovatePrs = vi.fn(async () => {
             throw new Error('fetch failed https://u:hunter2@host', { cause: { code: 'ECONNREFUSED' } });
         });
         await expect(refresh(deps, now)).rejects.toThrow();
@@ -156,7 +161,7 @@ describe('diagnosis and setup', () => {
             ...report,
             problems: [{ msg: 'Cannot reach https://user:hunter2@registry.example/pkg' }],
         };
-        client.downloadLatestReport = vi.fn(async () => ({ runId: 5, raw: dirty as unknown }));
+        deps.store.readCurrentReport = vi.fn(async () => ({ runId: RUN_ID, raw: dirty as unknown }));
         await refresh(deps, now);
         expect(JSON.stringify(saved.model)).not.toContain('hunter2');
     });

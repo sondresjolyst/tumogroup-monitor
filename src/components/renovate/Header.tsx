@@ -1,8 +1,8 @@
 import { SignOutButton } from '@/components/auth/SignOutButton';
-import type { WorkflowRun } from '@/lib/model/types';
+import type { RenovateRun } from '@/lib/model/types';
 import { formatOslo } from './format';
 
-export function Header({ latestRun, lastRefresh }: { latestRun: WorkflowRun | null; lastRefresh: Date | null }) {
+export function Header({ latestRun, lastRefresh }: { latestRun: RenovateRun | null; lastRefresh: Date | null }) {
     return (
         <header className="flex flex-col gap-1">
             <div className="flex items-center justify-between gap-4">
@@ -14,7 +14,7 @@ export function Header({ latestRun, lastRefresh }: { latestRun: WorkflowRun | nu
                     Last run{' '}
                     {latestRun ? (
                         <span className="text-foreground">
-                            {formatOslo(latestRun.startedAt)}, {latestRun.conclusion ?? 'in progress'}
+                            {formatOslo(latestRun.startedAt)}, {latestRun.conclusion}
                         </span>
                     ) : (
                         'none recorded'

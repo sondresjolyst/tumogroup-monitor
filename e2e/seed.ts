@@ -1,10 +1,11 @@
 import { Pool } from 'pg';
-import { applySchema, saveSuccess, upsertRuns } from '@/lib/db/store';
+import { applySchema, recordRun, saveSuccess, type NewRun } from '@/lib/db/store';
 import { buildModel } from '@/lib/model/build';
 import fixture from '@/lib/model/fixtures/report.json';
 import { sanitizeModel } from '@/lib/model/sanitize';
-import type { RenovatePr, WorkflowRun } from '@/lib/model/types';
+import type { RenovatePr } from '@/lib/model/types';
 import { parseReport } from '@/lib/report/schema';
+import { lastEndedSunday, readSchedule } from '@/lib/schedule';
 
 // The rows stay in the same sections on any day, because they are built for one fixed time.
 const MODEL_TIME = new Date('2026-11-02T17:00:00Z');
@@ -32,21 +33,35 @@ const prs = [
     pr('example-org/app-one', 44, 'renovate/python-3.x', 'A PR with no address', AUTOMERGE, 'none', ''),
 ];
 
-// The newest run on main is 33 hours old on the real clock, so the page must warn that the data is old.
-const seedTime = Date.now();
-const runs: WorkflowRun[] = [
-    { id: 9003, event: 'workflow_dispatch', headBranch: 'example/test-branch', startedAt: new Date(seedTime - HOUR_MS).toISOString(), updatedAt: new Date(seedTime - HOUR_MS + 60_000).toISOString(), conclusion: 'failure' },
-    { id: 9002, event: 'schedule', headBranch: 'main', startedAt: new Date(seedTime - 33 * HOUR_MS).toISOString(), updatedAt: new Date(seedTime - 33 * HOUR_MS + 300_000).toISOString(), conclusion: 'success' },
-    { id: 9001, event: 'workflow_dispatch', headBranch: 'main', startedAt: '2026-10-20T10:00:00Z', updatedAt: '2026-10-20T10:04:00Z', conclusion: 'failure' },
-];
+const at = (ms: number) => new Date(ms);
+const run = (startMs: number, minutes: number, overrides: Partial<NewRun>): NewRun => ({
+    podName: 'renovate-seed',
+    dryRun: false,
+    startedAt: at(startMs),
+    finishedAt: at(startMs + minutes * 60_000),
+    exitCode: 0,
+    conclusion: 'success',
+    report: null,
+    reportError: null,
+    ...overrides,
+});
 
 async function main() {
+    // The same schedule as the page, so the seeded runs fall on the right side of the last Sunday.
+    const seedTime = Date.now();
+    const schedule = readSchedule(process.env, new Date(seedTime));
+    const sunday = lastEndedSunday(schedule, new Date(seedTime));
     const pool = new Pool({ connectionString: process.env.DATABASE_URL });
     try {
         await applySchema(pool);
-        await upsertRuns(pool, runs);
-        const model = sanitizeModel(buildModel(parseReport(fixture), prs, [runs[2]], MODEL_TIME));
-        await saveSuccess(pool, model, 9002, new Date(seedTime - 33 * HOUR_MS));
+        // A real run two days before the last Sunday holds the current report.
+        const current = await recordRun(pool, run(sunday.start.getTime() - 48 * HOUR_MS, 11, { podName: 'renovate-29000001-older', report: fixture }), true);
+        // The only real run on that Sunday failed, so the page must warn.
+        await recordRun(pool, run(sunday.start.getTime() + 21.5 * HOUR_MS, 4, { podName: 'renovate-29000002-sunday', exitCode: 1, conclusion: 'failure' }), false);
+        await recordRun(pool, run(seedTime - HOUR_MS, 6, { podName: 'renovate-manual-dry', dryRun: true, report: fixture }), false);
+        const model = sanitizeModel(buildModel(parseReport(fixture), prs, MODEL_TIME));
+        // The last refresh was 33 hours ago on the real clock, so the page must warn that the data is old.
+        if (!current || !(await saveSuccess(pool, model, current, at(seedTime - 33 * HOUR_MS)))) throw new Error('The model was not saved.');
     } finally {
         await pool.end();
     }

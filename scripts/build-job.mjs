@@ -5,8 +5,13 @@ import { build } from 'esbuild';
 const banner = "import { createRequire as createBannerRequire } from 'node:module';\nconst require = createBannerRequire(import.meta.url);";
 
 await build({
-    entryPoints: ['src/job/main.ts'],
-    outfile: 'job/refresh.mjs',
+    entryPoints: {
+        refresh: 'src/job/main.ts',
+        token: 'src/job/token-main.ts',
+        ingest: 'src/job/ingest-main.ts',
+    },
+    outdir: 'job',
+    outExtension: { '.js': '.mjs' },
     bundle: true,
     platform: 'node',
     format: 'esm',
