@@ -1,19 +1,20 @@
-import { CONFIG_REPO_URL } from '@/lib/github/client';
+import { runLogsUrl, type GrafanaConfig } from '@/lib/grafana';
 import { runRows } from '@/lib/model/build';
-import { MAIN_BRANCH, type WorkflowRun } from '@/lib/model/types';
+import type { RenovateRun } from '@/lib/model/types';
+import type { Schedule } from '@/lib/schedule';
 import { formatDuration, formatOslo, formatOsloTime } from './format';
 import { Cell, EmptyText, ExternalLink, Row, Section, Table } from './ui';
 
 const SHOWN_RUNS = 20;
 
-export function RunHistory({ runs }: { runs: WorkflowRun[] }) {
-    const rows = runRows(runs).slice(0, SHOWN_RUNS);
+export function RunHistory({ runs, schedule, grafana }: { runs: RenovateRun[]; schedule: Schedule; grafana: GrafanaConfig | null }) {
+    const rows = runRows(runs, schedule).slice(0, SHOWN_RUNS);
     return (
         <Section id="runs" title="Run history" count={rows.length}>
             {rows.length === 0 ? (
                 <EmptyText>No runs recorded.</EmptyText>
             ) : (
-                <Table names={['Planned', 'Started', 'Late since', 'Duration', 'Conclusion', 'Event']}>
+                <Table names={['Planned', 'Started', 'Late since', 'Duration', 'Conclusion', 'Kind']}>
                     {rows.map((row) => (
                         <Row key={row.id}>
                             <Cell label={row.plannedSlot ? 'Planned' : undefined} kind="time">
@@ -30,11 +31,11 @@ export function RunHistory({ runs }: { runs: WorkflowRun[] }) {
                                 {formatDuration(row.durationMs)}
                             </Cell>
                             <Cell label="Conclusion" labelHidden>
-                                <ExternalLink href={`${CONFIG_REPO_URL}/actions/runs/${row.id}`}>{row.conclusion ?? 'in progress'}</ExternalLink>
+                                <ExternalLink href={grafana && runLogsUrl(grafana, row.podName, row.startedAt, row.finishedAt)}>{row.conclusion}</ExternalLink>
+                                {row.reason && <span className="text-muted">. {row.reason}</span>}
                             </Cell>
-                            <Cell label="Event" labelHidden>
-                                {row.event}
-                                {row.headBranch && row.headBranch !== MAIN_BRANCH && ` on ${row.headBranch}`}
+                            <Cell label="Kind" labelHidden>
+                                {row.dryRun ? 'Dry run' : 'Run'}
                             </Cell>
                         </Row>
                     ))}

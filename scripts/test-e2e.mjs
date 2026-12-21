@@ -1,7 +1,8 @@
-// Runs the Playwright checks against the production build, with a seeded Postgres and a test-only
-// session. Run `npm run build` first. Every value here is invented for the test.
+// Runs the Playwright checks against the production build and the job bundles, with a seeded Postgres
+// and a test-only session. Run `npm run build` and `npm run build:job` first. Every value here is
+// invented for the test.
 import { spawn, spawnSync } from 'node:child_process';
-import { cpSync } from 'node:fs';
+import { cpSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { encode } from 'next-auth/jwt';
 
@@ -12,6 +13,15 @@ const name = 'tumogroup-monitor-e2e-db';
 const dbPort = '54330';
 const appPort = process.env.E2E_APP_PORT ?? '3930';
 const databaseUrl = `postgres://postgres:test@127.0.0.1:${dbPort}/monitor_e2e`;
+// The job checks write runs of their own, so they get a database of their own.
+const jobsDatabaseUrl = `postgres://postgres:test@127.0.0.1:${dbPort}/monitor_jobs`;
+const pageSettings = {
+    RENOVATE_SCHEDULES: '["30 21-23 * * 0","30 22 * * 1-6"]',
+    RENOVATE_TIME_ZONE: 'Europe/Oslo',
+    GRAFANA_URL: 'https://grafana.example.test',
+    GRAFANA_LOKI_DATASOURCE_UID: 'loki-e2e',
+    RENOVATE_LOG_NAMESPACE: 'renovate',
+};
 const baseUrl = `http://localhost:${appPort}`;
 const secret = 'invented-e2e-secret-0123456789abcdef';
 const ownerId = '7770001';
@@ -38,6 +48,9 @@ async function waitFor(check, what) {
 let server = null;
 let code = 1;
 try {
+    for (const bundle of ['refresh', 'token', 'ingest']) {
+        if (!existsSync(fileURLToPath(new URL(`../job/${bundle}.mjs`, import.meta.url)))) throw new Error('Run npm run build:job first.');
+    }
     cleanupDb();
     const started = docker(
         'run', '--detach', '--name', name,
@@ -52,7 +65,10 @@ try {
         return probe.status === 0 && probe.stdout.trim() === '1';
     }, 'Postgres');
 
-    if (run('tsx/dist/cli.mjs', ['e2e/seed.ts'], { DATABASE_URL: databaseUrl }) !== 0) throw new Error('Could not seed the database.');
+    if (docker('exec', name, 'psql', '-U', 'postgres', '-h', '127.0.0.1', '-d', 'monitor_e2e', '-c', 'CREATE DATABASE monitor_jobs').status !== 0) {
+        throw new Error('Could not create the job database.');
+    }
+    if (run('tsx/dist/cli.mjs', ['e2e/seed.ts'], { DATABASE_URL: databaseUrl, ...pageSettings }) !== 0) throw new Error('Could not seed the database.');
 
     cpSync(fileURLToPath(new URL('../.next/static', import.meta.url)), `${standalone}.next/static`, { recursive: true });
     server = spawn(process.execPath, ['server.js'], {
@@ -69,6 +85,7 @@ try {
             ALLOWED_GITHUB_USER_ID: ownerId,
             GITHUB_CLIENT_ID: 'invented-client-id',
             GITHUB_CLIENT_SECRET: 'invented-client-secret',
+            ...pageSettings,
         },
     });
     await waitFor(async () => {
@@ -80,7 +97,12 @@ try {
     }, 'The app');
 
     const token = await encode({ token: { githubId: ownerId }, secret });
-    code = run('@playwright/test/cli.js', ['test', ...process.argv.slice(2)], { E2E_BASE_URL: baseUrl, E2E_SESSION_TOKEN: token, E2E_DATABASE_URL: databaseUrl });
+    code = run('@playwright/test/cli.js', ['test', ...process.argv.slice(2)], {
+        E2E_BASE_URL: baseUrl,
+        E2E_SESSION_TOKEN: token,
+        E2E_DATABASE_URL: databaseUrl,
+        E2E_JOBS_DATABASE_URL: jobsDatabaseUrl,
+    });
 } catch (error) {
     console.error(error instanceof Error ? error.message : 'The check failed.');
 } finally {

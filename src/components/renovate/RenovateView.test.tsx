@@ -3,12 +3,16 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { RenovateView, type RenovateViewProps } from './RenovateView';
 import type { UpdateRow } from '@/lib/model/types';
-import { NOW, hoursAgo, model, pr, problem, state, update, workflowRun } from './test-state';
+import { readGrafana } from '@/lib/grafana';
+import { TEST_SCHEDULE } from '@/lib/test-schedule';
+import { NOW, hoursAgo, model, pr, problem, renovateRun, state, update } from './test-state';
 
 const SECTIONS = ['Needs your approval', 'In cooldown', 'Waiting for Sunday', 'Other open PRs', 'Problems', 'Run history'];
 
 const show = (props: Partial<RenovateViewProps> = {}) =>
-    render(<RenovateView state={state()} runs={[]} now={NOW} {...props} />);
+    render(<RenovateView config={{ schedule: TEST_SCHEDULE, grafana: null }} state={state()} runs={[]} now={NOW} {...props} />);
+
+const grafana = readGrafana({ GRAFANA_URL: 'https://grafana.example.test', GRAFANA_LOKI_DATASOURCE_UID: 'loki', RENOVATE_LOG_NAMESPACE: 'renovate' });
 
 const headings = () => screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.firstChild?.textContent);
 
@@ -55,7 +59,7 @@ describe('RenovateView', () => {
     it('header shows last run, conclusion and last refresh in Oslo time', () => {
         show({
             state: state({ lastSuccessAt: new Date('2026-11-02T16:45:00Z') }),
-            runs: [workflowRun()],
+            runs: [renovateRun()],
         });
         const banner = screen.getByRole('banner');
         expect(banner.textContent).toContain('Last run');
@@ -65,44 +69,68 @@ describe('RenovateView', () => {
         expect(banner.textContent).toContain('Mon 2 Nov 17:45');
     });
 
-    it('header says a run is still going when it has no conclusion', () => {
-        show({ runs: [workflowRun({ conclusion: null })] });
-        expect(screen.getByRole('banner').textContent).toContain('in progress');
-    });
-
-    it('the header shows the latest run on main, not a newer branch run', () => {
-        const branchRun = workflowRun({ id: 502, event: 'workflow_dispatch', headBranch: 'example/test-branch', startedAt: '2026-11-02T10:00:00Z', updatedAt: '2026-11-02T10:01:00Z', conclusion: 'failure' });
-        show({ runs: [branchRun, workflowRun()] });
+    it('the header shows the latest real run, not a newer dry run', () => {
+        const dryRun = renovateRun({ id: 'run-502', dryRun: true, startedAt: '2026-11-02T10:00:00Z', finishedAt: '2026-11-02T10:01:00Z', conclusion: 'failure' });
+        show({ runs: [dryRun, renovateRun()] });
         const banner = screen.getByRole('banner').textContent;
         expect(banner).toContain('Mon 2 Nov 03:20, success');
         expect(banner).not.toContain('failure');
     });
 
-    it('the header says none recorded when no run was on main', () => {
-        show({ runs: [workflowRun({ headBranch: 'example/test-branch' }), workflowRun({ id: 503, headBranch: null })] });
+    it('the header says none recorded when every run was a dry run', () => {
+        show({ runs: [renovateRun({ dryRun: true })] });
         expect(screen.getByRole('banner').textContent).toContain('Last run none recorded');
     });
 
-    it('run history lists every run and marks the branch of a run that is not on main', () => {
-        const branchRun = workflowRun({ id: 502, event: 'workflow_dispatch', headBranch: 'example/test-branch', startedAt: '2026-11-02T10:00:00Z' });
-        show({ runs: [branchRun, workflowRun(), workflowRun({ id: 503, headBranch: null, startedAt: '2026-11-01T02:20:00Z' })] });
+    it('run history lists every run and marks dry runs', () => {
+        const dryRun = renovateRun({ id: 'run-502', dryRun: true, startedAt: '2026-11-02T10:00:00Z', finishedAt: '2026-11-02T10:01:00Z' });
+        show({ runs: [dryRun, renovateRun(), renovateRun({ id: 'run-503', startedAt: '2026-11-01T02:20:00Z', finishedAt: '2026-11-01T02:30:00Z' })] });
         const rows = within(section('Run history')).getAllByRole('row').slice(1);
         expect(rows).toHaveLength(3);
-        expect(rows[0].textContent).toContain('workflow_dispatch on example/test-branch');
-        expect(rows[1].textContent).not.toContain(' on ');
-        expect(rows[2].textContent).not.toContain(' on ');
+        expect(rows[0].textContent).toContain('Dry run');
+        expect(rows[1].textContent).not.toContain('Dry run');
+        expect(rows[2].textContent).not.toContain('Dry run');
+    });
+
+    it('a run whose report was not used says why in run history and in a warning', () => {
+        show({ runs: [renovateRun({ conclusion: 'failure', reportError: 'The report has an unexpected format at repositories.' })] });
+        const row = within(section('Run history')).getAllByRole('row')[1];
+        expect(row.textContent).toContain('failure. The report was not used. The report has an unexpected format at repositories.');
+        expect(screen.getByRole('status').textContent).toBe(
+            'The latest run, at Mon 2 Nov 03:20, failed. The report was not used. The report has an unexpected format at repositories.',
+        );
+    });
+
+    it.each([
+        [124, 'Renovate timed out.'],
+        [78, 'The Renovate token file was missing or empty.'],
+    ])('a run that exited with %i gives a readable reason', (exitCode, reason) => {
+        show({ runs: [renovateRun({ conclusion: 'failure', exitCode, reportError: 'The run wrote no report.' })] });
+        expect(within(section('Run history')).getAllByRole('row')[1].textContent).toContain(`failure. ${reason}`);
+        expect(screen.getByRole('status').textContent).toBe(`The latest run, at Mon 2 Nov 03:20, failed. ${reason}`);
+    });
+
+    it('a dry run with a bad report gives no page warning', () => {
+        show({ runs: [renovateRun({ dryRun: true, conclusion: 'failure', reportError: 'bad' })] });
+        expect(screen.queryByRole('status')).toBeNull();
+    });
+
+    it('a schedule setting that is wrong fails closed with the reason, and shows no data', () => {
+        show({ config: { error: 'RENOVATE_SCHEDULES is not set' }, state: state({ model: fullModel() }), runs: [renovateRun()] });
+        expect(screen.getByRole('alert').textContent).toBe('The Renovate schedule setting is wrong. RENOVATE_SCHEDULES is not set.');
+        expect(screen.queryAllByRole('heading', { level: 2 })).toEqual([]);
     });
 
     it('no model shows the empty state, not an empty list', () => {
         show({ state: state({ model: null, lastSuccessAt: null }) });
-        expect(screen.getByText('No data yet. The first refresh has not finished.')).toBeTruthy();
+        expect(screen.getByText('No data yet. No Renovate run has stored a report.')).toBeTruthy();
         expect(screen.queryAllByRole('heading', { level: 2 })).toEqual([]);
         expect(screen.queryByText(/nothing/i)).toBeNull();
     });
 
     it('no model with a failure shows the failure too', () => {
         show({ state: state({ model: null, lastSuccessAt: null, lastError: 'The Renovate report has an unexpected format at repositories.', lastErrorAt: hoursAgo(1) }) });
-        expect(screen.getByText('No data yet. The first refresh has not finished.')).toBeTruthy();
+        expect(screen.getByText('No data yet. No Renovate run has stored a report.')).toBeTruthy();
         expect(screen.getByRole('alert').textContent).toContain('The Renovate report has an unexpected format at repositories.');
     });
 
@@ -117,13 +145,13 @@ describe('RenovateView', () => {
             state: state({
                 model: fullModel(),
                 lastSuccessAt: hoursAgo(3),
-                lastError: 'No Renovate report artifact was found in the recent workflow runs.',
+                lastError: 'GitHub pull request search failed with status 500.',
                 lastErrorAt: hoursAgo(1),
             }),
         });
         const warning = screen.getByRole('alert');
         expect(screen.queryByRole('status')).toBeNull();
-        expect(warning.textContent).toContain('No Renovate report artifact was found');
+        expect(warning.textContent).toContain('GitHub pull request search failed with status 500.');
         expect(warning.textContent).toContain('3 hours');
         expect(headings()).toEqual(SECTIONS);
         expect(screen.getByText('Update vite to v9')).toBeTruthy();
@@ -150,14 +178,14 @@ describe('RenovateView', () => {
     });
 
     it('a report 31 hours old gives no warning when the refresh is recent', () => {
-        const reportRun = workflowRun({ id: 77, startedAt: hoursAgo(31).toISOString(), updatedAt: hoursAgo(31).toISOString() });
-        show({ state: state({ reportRunId: 77 }), runs: [reportRun] });
+        const reportRun = renovateRun({ id: 'run-77', startedAt: hoursAgo(31).toISOString(), finishedAt: hoursAgo(31).toISOString() });
+        show({ state: state({ reportRunId: 'run-77' }), runs: [reportRun] });
         expect(screen.queryByRole('status')).toBeNull();
     });
 
     it('an old report and a dead job each get a warning', () => {
-        const oldRun = workflowRun({ id: 77, startedAt: hoursAgo(33).toISOString(), updatedAt: hoursAgo(33).toISOString() });
-        show({ state: state({ reportRunId: 77, lastSuccessAt: hoursAgo(2) }), runs: [oldRun] });
+        const oldRun = renovateRun({ id: 'run-77', startedAt: hoursAgo(33).toISOString(), finishedAt: hoursAgo(33).toISOString() });
+        show({ state: state({ reportRunId: 'run-77', lastSuccessAt: hoursAgo(2) }), runs: [oldRun] });
         const texts = screen.getAllByRole('status').map((item) => item.textContent);
         expect(texts).toHaveLength(2);
         expect(texts[0]).toContain('The data is 2 hours old.');
@@ -165,18 +193,29 @@ describe('RenovateView', () => {
     });
 
     it('a report older than 32 hours warns even when the refresh is recent', () => {
-        const oldRun = workflowRun({ id: 77, startedAt: hoursAgo(33).toISOString(), updatedAt: hoursAgo(33).toISOString() });
-        const newRun = workflowRun({ id: 78, startedAt: hoursAgo(2).toISOString(), updatedAt: hoursAgo(2).toISOString() });
-        const { unmount } = show({ state: state({ reportRunId: 77 }), runs: [newRun, oldRun] });
+        const oldRun = renovateRun({ id: 'run-77', startedAt: hoursAgo(33).toISOString(), finishedAt: hoursAgo(33).toISOString() });
+        const newRun = renovateRun({ id: 'run-78', startedAt: hoursAgo(2).toISOString(), finishedAt: hoursAgo(2).toISOString() });
+        const { unmount } = show({ state: state({ reportRunId: 'run-77' }), runs: [newRun, oldRun] });
         expect(screen.getByRole('status').textContent).toContain('The Renovate report is 33 hours old.');
         unmount();
-        show({ state: state({ reportRunId: 78 }), runs: [newRun, oldRun] });
+        show({ state: state({ reportRunId: 'run-78' }), runs: [newRun, oldRun] });
         expect(screen.queryByRole('status')).toBeNull();
     });
 
-    it('shows the warnings from the model', () => {
-        show({ state: state({ model: model({ warnings: [{ kind: 'no-sunday-run', message: 'No scheduled run started on Sunday 1 Nov 2026.' }] }) }) });
-        expect(screen.getByRole('status').textContent).toBe('No scheduled run started on Sunday 1 Nov 2026.');
+    it('warns from the runs and the schedule when no run started on the last Sunday', () => {
+        const old = renovateRun({ id: 'run-1', startedAt: '2026-10-29T02:20:00Z', finishedAt: '2026-10-29T02:30:00Z' });
+        show({ runs: [renovateRun({ id: 'run-2' }), old] });
+        expect(screen.getByRole('status').textContent).toBe('No run started on Sunday 1 Nov 2026.');
+    });
+
+    it('a run on Sunday clears the warning, and the schedule decides which day a run belongs to', () => {
+        const old = renovateRun({ id: 'run-1', startedAt: '2026-10-29T02:20:00Z', finishedAt: '2026-10-29T02:30:00Z' });
+        const sunday = renovateRun({ id: 'run-2', startedAt: '2026-11-01T02:20:00Z', finishedAt: '2026-11-01T02:30:00Z' });
+        const { unmount } = show({ runs: [sunday, old] });
+        expect(screen.queryByRole('status')).toBeNull();
+        unmount();
+        show({ config: { schedule: { ...TEST_SCHEDULE, timeZone: 'America/Los_Angeles' }, grafana: null }, runs: [sunday, old] });
+        expect(screen.getByRole('status').textContent).toBe('No run started on Sunday 1 Nov 2026.');
     });
 
     it('empty section says it has nothing waiting', () => {
@@ -199,7 +238,7 @@ describe('RenovateView', () => {
     });
 
     it('each section shows its columns and GitHub links from the spec', () => {
-        show({ state: state({ model: fullModel() }), runs: [workflowRun()] });
+        show({ state: state({ model: fullModel() }), runs: [renovateRun()] });
 
         const approval = section('Needs your approval');
         const firstPr = within(approval).getAllByRole('row')[1];
@@ -243,21 +282,28 @@ describe('RenovateView', () => {
         expect(hrefs(problems)).toContain('https://github.com/example-org/app-two');
 
         const history = section('Run history');
-        expect(headers(history)).toEqual(['Planned', 'Started', 'Late since', 'Duration', 'Conclusion', 'Event']);
+        expect(headers(history)).toEqual(['Planned', 'Started', 'Late since', 'Duration', 'Conclusion', 'Kind']);
         const runRow = within(history).getAllByRole('row')[1];
         expect(runRow.textContent).toContain('Mon 2 Nov 03:15');
         expect(runRow.textContent).toContain('Mon 2 Nov 03:20');
         expect(runRow.textContent).toContain('03:15, 5 min');
         expect(runRow.textContent).toContain('5 min 30 s');
         expect(runRow.textContent).toContain('success');
-        expect(hrefs(runRow)).toEqual(['https://github.com/sondresjolyst/si-renovate-config/actions/runs/501']);
+        expect(hrefs(runRow)).toEqual([]);
     });
 
-    it('a run that was not scheduled has no planned time', () => {
-        show({ runs: [workflowRun({ event: 'workflow_dispatch' })] });
+    it('with Grafana set, the conclusion links to the Loki logs of the pod over the run', () => {
+        show({ config: { schedule: TEST_SCHEDULE, grafana }, runs: [renovateRun()] });
+        const [href] = hrefs(within(section('Run history')).getAllByRole('row')[1]);
+        const url = new URL(href ?? '');
+        expect(url.origin + url.pathname).toBe('https://grafana.example.test/explore');
+        expect(url.searchParams.get('panes')).toContain('{namespace=\\"renovate\\", pod=\\"renovate-29000000-abcde\\"}');
+    });
+
+    it('a run with no planned slot in the last 8 days says so', () => {
+        show({ config: { schedule: { crons: ['0 3 1 1 *'], timeZone: 'UTC' }, grafana: null }, runs: [renovateRun()] });
         const row = within(section('Run history')).getAllByRole('row')[1];
         expect(row.textContent).toContain('Not planned');
-        expect(row.textContent).toContain('workflow_dispatch');
     });
 
     it('a group PR with no single source says the notes are in the PR, and takes no link', () => {
@@ -347,19 +393,16 @@ describe('RenovateView', () => {
 
     it('a warning that is not a failure uses status, and a failure uses alert', () => {
         show({
-            state: state({
-                model: model({ warnings: [{ kind: 'no-sunday-run', message: 'No scheduled run.' }] }),
-                lastError: 'It broke.',
-                lastErrorAt: hoursAgo(1),
-            }),
+            state: state({ lastError: 'It broke.', lastErrorAt: hoursAgo(1) }),
+            runs: [renovateRun({ id: 'run-2' }), renovateRun({ id: 'run-1', startedAt: '2026-10-29T02:20:00Z', finishedAt: '2026-10-29T02:30:00Z' })],
         });
-        expect(screen.getByRole('status').textContent).toBe('No scheduled run.');
+        expect(screen.getByRole('status').textContent).toBe('No run started on Sunday 1 Nov 2026.');
         expect(screen.getByRole('alert').textContent).toContain('It broke.');
     });
 
     describe('phone layout', () => {
         it('tables keep their roles when the phone layout makes them blocks', () => {
-            const { container } = show({ state: state({ model: fullModel() }), runs: [workflowRun()] });
+            const { container } = show({ state: state({ model: fullModel() }), runs: [renovateRun()] });
             expect(container.querySelectorAll('table:not([role="table"])')).toHaveLength(0);
             expect(container.querySelectorAll('tr:not([role="row"])')).toHaveLength(0);
             expect(container.querySelectorAll('td:not([role="cell"])')).toHaveLength(0);
@@ -367,7 +410,7 @@ describe('RenovateView', () => {
         });
 
         it('every cell names its column for the phone layout', () => {
-            show({ state: state({ model: fullModel() }), runs: [workflowRun()] });
+            show({ state: state({ model: fullModel() }), runs: [renovateRun()] });
             const labels = (name: string) => {
                 const row = within(section(name)).getAllByRole('row')[1];
                 return [...row.querySelectorAll('[data-phone-label]')].map((label) => label.textContent?.trim());
@@ -376,7 +419,7 @@ describe('RenovateView', () => {
             expect(labels('In cooldown')).toEqual(['Repo', 'Update', 'Cooldown', 'PR', 'Links']);
             expect(labels('Other open PRs')).toEqual(['Repo', 'Title', 'Age', 'Checks', 'Links']);
             expect(labels('Problems')).toEqual(['Kind', 'Repo', 'Package', 'Details']);
-            expect(labels('Run history')).toEqual(['Planned', 'Started', 'Late since', 'Duration', 'Conclusion', 'Event']);
+            expect(labels('Run history')).toEqual(['Planned', 'Started', 'Late since', 'Duration', 'Conclusion', 'Kind']);
         });
 
         it('values that need a name show it, and others are for screen readers only', () => {
@@ -442,7 +485,7 @@ describe('RenovateView', () => {
         });
 
         it('rows with another expected PR stay separate, so that date is never wrong', () => {
-            show({ state: cooldownModel([inRepo('app-one'), inRepo('app-two', { expectedPr: '2026-11-15T02:15:00.000Z' })]) });
+            show({ state: cooldownModel([inRepo('app-one'), inRepo('app-two', { cooldownEnd: '2026-11-09T17:00:00.000Z' })]) });
             const rows = bodyRows();
             expect(rows).toHaveLength(2);
             expect(rows[1].textContent).toContain('Expected Sun 15 Nov 03:15');
@@ -608,7 +651,7 @@ describe('RenovateView', () => {
         const rows = (name: string) => section(name).textContent ?? '';
 
         it('repo filter, text filter and "No release date" filter narrow the rows without moving the sections', () => {
-            show({ state: state({ model: fullModel() }), runs: [workflowRun()] });
+            show({ state: state({ model: fullModel() }), runs: [renovateRun()] });
             expect(headings()).toEqual(SECTIONS);
 
             fireEvent.change(screen.getByLabelText('Repo'), { target: { value: 'example-org/app-two' } });

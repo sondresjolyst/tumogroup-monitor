@@ -16,7 +16,6 @@ const emptyModel = (): PageModel => ({
     waiting: [],
     otherPrs: [],
     problems: [],
-    warnings: [],
 });
 
 const update = (sourceUrl: string | null): UpdateRow => ({
@@ -94,7 +93,7 @@ describe('sanitizeModel', () => {
 describe('buildModel problem text', () => {
     it('uses a placeholder rather than dumping an unknown problem object', () => {
         const odd = { ...report, problems: [{ password: 'hunter2', other: 1 }] };
-        const model = buildModel(parseReport(odd), [], [], new Date('2026-11-02T10:00:00Z'));
+        const model = buildModel(parseReport(odd), [], new Date('2026-11-02T10:00:00Z'));
         const text = JSON.stringify(model);
         expect(text).not.toContain('hunter2');
         expect(model.problems.some((row) => row.message === 'Renovate reported a problem')).toBe(true);

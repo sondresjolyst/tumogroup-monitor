@@ -1,5 +1,5 @@
 import type { LatestState } from '@/lib/db/store';
-import { MODEL_VERSION, type PageModel, type PrRow, type ProblemRow, type UpdateRow, type WorkflowRun } from '@/lib/model/types';
+import { MODEL_VERSION, type PageModel, type PrRow, type ProblemRow, type RenovateRun, type UpdateRow } from '@/lib/model/types';
 
 export const NOW = new Date('2026-11-02T17:00:00Z');
 
@@ -42,13 +42,15 @@ export const problem = (overrides: Partial<ProblemRow> = {}): ProblemRow => ({
     ...overrides,
 });
 
-export const workflowRun = (overrides: Partial<WorkflowRun> = {}): WorkflowRun => ({
-    id: 501,
-    event: 'schedule',
-    headBranch: 'main',
+export const renovateRun = (overrides: Partial<RenovateRun> = {}): RenovateRun => ({
+    id: 'run-501',
+    podName: 'renovate-29000000-abcde',
+    dryRun: false,
     startedAt: '2026-11-02T02:20:00Z',
-    updatedAt: '2026-11-02T02:25:30Z',
+    finishedAt: '2026-11-02T02:25:30Z',
+    exitCode: 0,
     conclusion: 'success',
+    reportError: null,
     ...overrides,
 });
 
@@ -60,7 +62,6 @@ export const model = (overrides: Partial<PageModel> = {}): PageModel => ({
     waiting: [],
     otherPrs: [],
     problems: [],
-    warnings: [],
     ...overrides,
 });
 

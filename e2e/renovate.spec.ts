@@ -31,19 +31,39 @@ test('sections come in the order of the spec, with no browser errors', async ({ 
     expect(problems).toEqual([]);
 });
 
-test('warnings show on the page', async ({ page }) => {
+test('warnings show on the page, including the schedule warning from the run history', async ({ page }) => {
     await open(page);
     const warnings = page.getByRole('status');
     await expect(warnings.filter({ hasText: 'The data is 33 hours old.' })).toBeVisible();
-    await expect(warnings.filter({ hasText: /No scheduled run started on Sunday/ })).toBeVisible();
+    await expect(warnings.filter({ hasText: /^No run succeeded on Sunday \d{1,2} \w{3} \d{4}\.$/ })).toBeVisible();
 });
 
-test('the header shows the run on main, and run history marks the branch run', async ({ page }) => {
+test('the header shows the latest real run, and run history marks the dry run', async ({ page }) => {
     await open(page);
     const header = page.getByRole('banner');
-    await expect(header).toContainText('success');
-    await expect(header).not.toContainText('failure');
-    await expect(page.getByRole('region', { name: /^Run history/ }).getByText('workflow_dispatch on example/test-branch')).toBeVisible();
+    await expect(header).toContainText('failure');
+    const history = page.getByRole('region', { name: /^Run history/ });
+    await expect(history.getByRole('row')).toHaveCount(4);
+    await expect(history.getByRole('row').nth(1)).toContainText('Dry run');
+});
+
+test('each run links to its pod logs in Grafana', async ({ page }) => {
+    await open(page);
+    const links = page.getByRole('region', { name: /^Run history/ }).getByRole('link');
+    await expect(links).toHaveCount(3);
+    const hrefs = await links.evaluateAll((all) => all.map((link) => link.getAttribute('href') ?? ''));
+    const pods = hrefs.map((href) => {
+        const url = new URL(href);
+        expect(url.origin + url.pathname).toBe('https://grafana.example.test/explore');
+        const pane = Object.values(JSON.parse(url.searchParams.get('panes') ?? '{}'))[0] as { datasource: string; queries: Array<{ expr: string }> };
+        expect(pane.datasource).toBe('loki-e2e');
+        return pane.queries[0].expr;
+    });
+    expect(pods).toEqual([
+        '{namespace="renovate", pod="renovate-manual-dry"}',
+        '{namespace="renovate", pod="renovate-29000002-sunday"}',
+        '{namespace="renovate", pod="renovate-29000001-older"}',
+    ]);
 });
 
 test('a third-party title renders as text and an empty URL renders no link', async ({ page }) => {

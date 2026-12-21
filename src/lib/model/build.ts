@@ -1,16 +1,17 @@
 import type { Report, ReportRepository } from '../report/schema';
-import { cooldownEnd, lastEndedSunday, nextSundayRun, plannedSlotBefore } from '../schedule';
+import { cooldownEnd, lastEndedSunday, nextSundayRun, plannedSlotBefore, type Schedule } from '../schedule';
 import {
     MODEL_VERSION,
     type PageModel,
     type PrRow,
     type ProblemRow,
     type RenovatePr,
+    type RenovateRun,
     type RunRow,
+    type StoredUpdateRow,
     type Tag,
     type UpdateRow,
     type Warning,
-    type WorkflowRun,
 } from './types';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -21,8 +22,6 @@ const DIGEST_TYPES = new Set(['digest', 'pinDigest']);
 const EXPECTED_PROBLEM = /^Some release\(s\) did not have a releaseTimestamp/;
 /** The report can be a day older than the PR list, so these branches have had their PR even when none is open now. */
 const PR_DONE_RESULTS = new Set(['pr-created', 'pr-edited', 'done', 'automerged', 'already-existed']);
-
-const dateFormat = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Oslo', dateStyle: 'medium' });
 
 interface BranchInfo {
     major: boolean;
@@ -135,14 +134,14 @@ function candidates(repo: string, repository: ReportRepository, openBranches: Se
 }
 
 function updateRows(report: Report, openBranches: Set<string>, now: Date) {
-    const cooldown: UpdateRow[] = [];
-    const waiting: UpdateRow[] = [];
+    const cooldown: StoredUpdateRow[] = [];
+    const waiting: StoredUpdateRow[] = [];
     for (const [repo, repository] of Object.entries(report.repositories)) {
         for (const candidate of candidates(repo, repository, openBranches, now)) {
             const tags: Tag[] = [];
             if (candidate.updateType === 'major') tags.push('Major');
             if (candidate.noDate) tags.push('No release date');
-            const row: UpdateRow = {
+            const row: StoredUpdateRow = {
                 repo,
                 branch: candidate.branch,
                 dep: candidate.dep,
@@ -154,13 +153,11 @@ function updateRows(report: Report, openBranches: Set<string>, now: Date) {
                 releaseTimestamp: candidate.releaseTimestamp,
                 cooldownEnd: candidate.end?.toISOString() ?? null,
                 daysLeft: candidate.pending ? (candidate.end!.getTime() - now.getTime()) / DAY_MS : null,
-                // Renovate drops pending updates from a ready branch, so a pending update never comes before its own cooldown ends.
-                expectedPr: nextSundayRun(candidate.pending ? candidate.end! : now).toISOString(),
             };
             (candidate.pending ? cooldown : waiting).push(row);
         }
     }
-    const byName = (a: UpdateRow, b: UpdateRow) => a.repo.localeCompare(b.repo) || a.dep.localeCompare(b.dep);
+    const byName = (a: StoredUpdateRow, b: StoredUpdateRow) => a.repo.localeCompare(b.repo) || a.dep.localeCompare(b.dep);
     cooldown.sort((a, b) => a.cooldownEnd!.localeCompare(b.cooldownEnd!) || byName(a, b));
     waiting.sort(byName);
     return { cooldown, waiting };
@@ -249,42 +246,84 @@ function problemRows(report: Report): ProblemRow[] {
     return rows;
 }
 
-export function runRows(runs: WorkflowRun[]): RunRow[] {
+/** Exit codes the Renovate container writes for itself, besides Renovate's own. */
+const EXIT_REASONS: Record<number, string> = {
+    78: 'The Renovate token file was missing or empty.',
+    124: 'Renovate timed out.',
+};
+
+/** Why a run failed, in words, or null for a run that succeeded. */
+export function failureReason(run: Pick<RenovateRun, 'conclusion' | 'exitCode' | 'reportError'>): string | null {
+    if (run.conclusion === 'success') return null;
+    if (run.exitCode === null) return 'The run left no exit code.';
+    if (run.exitCode !== 0) return EXIT_REASONS[run.exitCode] ?? `Renovate exited with code ${run.exitCode}.`;
+    return run.reportError ? `The report was not used. ${run.reportError}` : 'The run left no start or finish time.';
+}
+
+/** Runs are told apart by start time alone, because a run started by hand looks the same as a planned one. */
+export function runRows(runs: RenovateRun[], schedule: Schedule): RunRow[] {
     return runs
         .map((run) => {
             const startedAt = new Date(run.startedAt);
             return {
                 id: run.id,
-                event: run.event,
-                headBranch: run.headBranch,
-                plannedSlot: run.event === 'schedule' ? plannedSlotBefore(startedAt).toISOString() : null,
+                podName: run.podName,
+                dryRun: run.dryRun,
+                plannedSlot: plannedSlotBefore(schedule, startedAt)?.toISOString() ?? null,
                 startedAt: startedAt.toISOString(),
-                durationMs: Math.max(0, new Date(run.updatedAt).getTime() - startedAt.getTime()),
+                finishedAt: new Date(run.finishedAt).toISOString(),
+                durationMs: Math.max(0, new Date(run.finishedAt).getTime() - startedAt.getTime()),
                 conclusion: run.conclusion,
+                reason: failureReason(run),
             };
         })
         .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
 }
 
-function sundayWarnings(runs: WorkflowRun[], now: Date): Warning[] {
-    const { start, end } = lastEndedSunday(now);
-    const oldest = Math.min(...runs.map((run) => new Date(run.startedAt).getTime()));
-    if (runs.length === 0 || oldest > start.getTime()) return [];
-    const scheduled = runs.filter((run) => run.event === 'schedule');
-    const starts = scheduled.map((run) => new Date(run.startedAt));
+/**
+ * A run counts for a slot by its start time, whatever started it. A dry run makes no pull requests,
+ * so it never counts as the Sunday run.
+ */
+export function scheduleWarnings(allRuns: RenovateRun[], schedule: Schedule, now: Date): Warning[] {
+    const runs = allRuns.filter((run) => !run.dryRun);
+    const { start, end } = lastEndedSunday(schedule, now);
+    const oldest = Math.min(...allRuns.map((run) => new Date(run.startedAt).getTime()));
+    if (allRuns.length === 0 || oldest > start.getTime()) return [];
     const inWindow = (date: Date) => date >= start && date < end;
-    const sunday = dateFormat.format(start);
-    if (starts.some(inWindow)) {
-        if (scheduled.some((run) => run.conclusion === 'success' && inWindow(new Date(run.startedAt)))) return [];
-        return [{ kind: 'failed-sunday-run', message: `No scheduled run succeeded on Sunday ${sunday}.` }];
+    const sundayRuns = runs.filter((run) => inWindow(new Date(run.startedAt)));
+    const sunday = new Intl.DateTimeFormat('en-GB', { timeZone: schedule.timeZone, dateStyle: 'medium' }).format(start);
+    if (sundayRuns.length > 0) {
+        if (sundayRuns.some((run) => run.conclusion === 'success')) return [];
+        return [{ kind: 'failed-sunday-run', message: `No run succeeded on Sunday ${sunday}.` }];
     }
-    if (starts.some((date) => date >= end && inWindow(plannedSlotBefore(date)))) {
-        return [{ kind: 'late-sunday-run', message: `The scheduled run for Sunday ${sunday} started after the day had ended.` }];
-    }
-    return [{ kind: 'no-sunday-run', message: `No scheduled run started on Sunday ${sunday}.` }];
+    const late = runs.some((run) => {
+        const started = new Date(run.startedAt);
+        const slot = plannedSlotBefore(schedule, started);
+        return started >= end && slot !== null && inWindow(slot);
+    });
+    if (late) return [{ kind: 'late-sunday-run', message: `The run for Sunday ${sunday} started after the day had ended.` }];
+    return [{ kind: 'no-sunday-run', message: `No run started on Sunday ${sunday}.` }];
 }
 
-export function buildModel(report: Report, prs: RenovatePr[], runs: WorkflowRun[], now: Date): PageModel {
+/**
+ * Renovate drops pending updates from a ready branch, so a pending update never comes before its own
+ * cooldown ends. The page works this out on each view, so the time moves on with the clock.
+ */
+export function withExpectedPr(rows: StoredUpdateRow[], schedule: Schedule, now: Date): UpdateRow[] {
+    const cache = new Map<number, string>();
+    return rows.map((row) => {
+        const cooldown = row.cooldownEnd ? new Date(row.cooldownEnd).getTime() : NaN;
+        const after = Number.isFinite(cooldown) ? Math.max(cooldown, now.getTime()) : now.getTime();
+        let expectedPr = cache.get(after);
+        if (!expectedPr) {
+            expectedPr = nextSundayRun(schedule, new Date(after)).toISOString();
+            cache.set(after, expectedPr);
+        }
+        return { ...row, expectedPr };
+    });
+}
+
+export function buildModel(report: Report, prs: RenovatePr[], now: Date): PageModel {
     const openBranches = new Set(prs.map((pr) => `${pr.repo}\n${pr.branch}`));
     const { cooldown, waiting } = updateRows(report, openBranches, now);
     const { needsApproval, otherPrs } = prRows(report, prs);
@@ -305,6 +344,5 @@ export function buildModel(report: Report, prs: RenovatePr[], runs: WorkflowRun[
         waiting,
         otherPrs,
         problems,
-        warnings: sundayWarnings(runs, now),
     };
 }

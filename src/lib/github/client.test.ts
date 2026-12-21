@@ -1,8 +1,7 @@
 import type { Server } from 'node:http';
-import { strToU8 } from 'fflate';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createClient, deriveChecks, normalizePrivateKey, redact } from './client';
-import { fakeAppId, fakeKey, fakePrNode, fakeRun, fakeToken, newFakeState, startFakeGitHub, type FakeState } from './fake-github';
+import { createClient, createInstallationToken, deriveChecks, normalizePrivateKey, readAppSettings, redact } from './client';
+import { fakeAppId, fakeClientId, fakeKey, fakePrNode, fakeToken, newFakeState, startFakeGitHub, type FakeState } from './fake-github';
 
 let state: FakeState;
 let server: Server;
@@ -21,93 +20,41 @@ afterEach(async () => {
 const client = (timeout = '2000') =>
     createClient({ GITHUB_APP_ID: fakeAppId, GITHUB_PRIVATE_KEY: fakeKey, GITHUB_API_URL: url, GITHUB_TIMEOUT_MS: timeout });
 
-describe('listRuns', () => {
-    it('maps workflow runs', async () => {
-        state.runs = [fakeRun(7, [])];
-        expect(await client().listRuns()).toEqual([
-            {
-                id: 7,
-                event: 'schedule',
-                headBranch: 'main',
-                startedAt: '2026-11-01T02:00:00Z',
-                updatedAt: '2026-11-01T02:20:00Z',
-                conclusion: 'success',
-            },
-        ]);
+describe('createInstallationToken', () => {
+    const settings = (appId = fakeAppId, timeout = '2000') =>
+        readAppSettings({ RENOVATE_GITHUB_CLIENT_ID: appId, RENOVATE_GITHUB_PRIVATE_KEY: fakeKey, GITHUB_API_URL: url, GITHUB_TIMEOUT_MS: timeout }, {
+            appId: 'RENOVATE_GITHUB_CLIENT_ID',
+            privateKey: 'RENOVATE_GITHUB_PRIVATE_KEY',
+        });
+
+    it('creates a token for the installation on the owner account', async () => {
+        expect(await createInstallationToken(settings())).toBe(fakeToken);
+        expect(state.tokensCreated).toEqual([42]);
     });
 
-    it('maps a run with no branch to null', async () => {
-        state.runs = [{ ...fakeRun(7, []), head_branch: null as unknown as string }];
-        expect((await client().listRuns())[0].headBranch).toBeNull();
+    it('accepts an app client ID as the issuer', async () => {
+        expect(await createInstallationToken(settings(fakeClientId))).toBe(fakeToken);
+    });
+
+    it('fails by name when the app is not installed for the owner', async () => {
+        state.installations = [{ id: 1, account: { login: 'someone-else' } }];
+        await expect(createInstallationToken(settings())).rejects.toThrow('The GitHub App is not installed for sondresjolyst');
+        expect(state.tokensCreated).toEqual([]);
+    });
+
+    it('fails on a wrong app ID without echoing the response', async () => {
+        await expect(createInstallationToken(settings('999'))).rejects.toThrow(/status 401/);
+    });
+
+    it('names the missing setting', () => {
+        expect(() => readAppSettings({ RENOVATE_GITHUB_CLIENT_ID: fakeAppId }, { appId: 'RENOVATE_GITHUB_CLIENT_ID', privateKey: 'RENOVATE_GITHUB_PRIVATE_KEY' })).toThrow(
+            'RENOVATE_GITHUB_PRIVATE_KEY is not set',
+        );
     });
 
     it('times out instead of waiting for a stuck call', async () => {
         state.hang = true;
-        const error = await client('100').listRuns().catch((caught: Error) => caught);
-        expect((error as Error).message).toMatch(/timed out/);
-    });
-});
-
-describe('downloadLatestReport', () => {
-    it('uses the previous real report when the newest run has only a dry-run artifact', async () => {
-        state.runs = [
-            fakeRun(3, [{ id: 30, name: 'renovate-report-dry-run', expired: false, report: { dry: true } }]),
-            fakeRun(2, [{ id: 20, name: 'renovate-report', expired: false, report: { real: 2 } }]),
-            fakeRun(1, [{ id: 10, name: 'renovate-report', expired: false, report: { real: 1 } }]),
-        ];
-        expect(await client().downloadLatestReport()).toEqual({ runId: 2, raw: { real: 2 } });
-    });
-
-    it('skips expired artifacts and runs that are not completed', async () => {
-        state.runs = [
-            fakeRun(4, [{ id: 40, name: 'renovate-report', expired: false, report: { x: 4 } }], { status: 'in_progress' }),
-            fakeRun(3, [{ id: 30, name: 'renovate-report', expired: true, report: { x: 3 } }]),
-            fakeRun(2, [{ id: 20, name: 'renovate-report', expired: false, report: { x: 2 } }]),
-        ];
-        expect(await client().downloadLatestReport()).toEqual({ runId: 2, raw: { x: 2 } });
-    });
-
-    it('returns null when no run has a report artifact', async () => {
-        state.runs = [fakeRun(1, [{ id: 10, name: 'renovate-report-dry-run', expired: false }])];
-        expect(await client().downloadLatestReport()).toBeNull();
-    });
-});
-
-describe('downloadLatestReport sources and size', () => {
-    const real = { id: 20, name: 'renovate-report', expired: false, report: { ok: true } };
-
-    it('skips branch runs, fork runs and failed runs', async () => {
-        const art = (id: number) => [{ id, name: 'renovate-report', expired: false, report: { id } }];
-        state.runs = [
-            fakeRun(5, art(50), { head_branch: 'feature' }),
-            fakeRun(4, art(40), { head_repository: { full_name: 'someone-else/si-renovate-config' } }),
-            fakeRun(3, art(30), { conclusion: 'failure' }),
-            fakeRun(2, [real]),
-        ];
-        expect(await client().downloadLatestReport()).toEqual({ runId: 2, raw: { ok: true } });
-    });
-
-    it('rejects a download over 20 MB by Content-Length', async () => {
-        const zipBytes = new Uint8Array(21 * 1024 * 1024);
-        state.runs = [fakeRun(1, [{ ...real, zipBytes }])];
-        await expect(client().downloadLatestReport()).rejects.toThrow(/too large/);
-    });
-
-    it('rejects a download over 20 MB by actual length when there is no Content-Length', async () => {
-        const zipBytes = new Uint8Array(21 * 1024 * 1024);
-        state.runs = [fakeRun(1, [{ ...real, zipBytes, chunked: true }])];
-        await expect(client().downloadLatestReport()).rejects.toThrow(/too large/);
-    });
-
-    it('fails by name when report.json is missing and does not use another file', async () => {
-        state.runs = [fakeRun(1, [{ ...real, files: { 'other.json': strToU8('{"a":1}') } }])];
-        await expect(client().downloadLatestReport()).rejects.toThrow(/no report\.json/);
-    });
-
-    it('rejects a report.json that inflates past 100 MB without inflating it', async () => {
-        const files = { 'report.json': new Uint8Array(101 * 1024 * 1024) };
-        state.runs = [fakeRun(1, [{ ...real, files }])];
-        await expect(client().downloadLatestReport()).rejects.toThrow(/too large/);
+        await expect(createInstallationToken(settings(fakeAppId, '100'))).rejects.toThrow(/timed out/);
     });
 });
 
@@ -257,9 +204,9 @@ describe('auth', () => {
     it('accepts a key with literal backslash n sequences', async () => {
         const escaped = fakeKey.replace(/\n/g, '\\n');
         expect(normalizePrivateKey(escaped)).toBe(fakeKey);
-        state.runs = [fakeRun(7, [])];
+        state.prPages = [[fakePrNode(1)]];
         const escapedClient = createClient({ GITHUB_APP_ID: fakeAppId, GITHUB_PRIVATE_KEY: escaped, GITHUB_API_URL: url });
-        expect(await escapedClient.listRuns()).toHaveLength(1);
+        expect(await escapedClient.listOpenRenovatePrs()).toHaveLength(1);
     });
 
     it('fails with a safe message when a variable is missing', () => {
@@ -268,7 +215,7 @@ describe('auth', () => {
 
     it('does not leak the key when it cannot be parsed', async () => {
         const bad = createClient({ GITHUB_APP_ID: '1', GITHUB_PRIVATE_KEY: 'not-a-key-SECRET', GITHUB_API_URL: url });
-        const error = await bad.listRuns().catch((caught: Error) => caught);
+        const error = await bad.listOpenRenovatePrs().catch((caught: Error) => caught);
         expect((error as Error).message).not.toContain('SECRET');
     });
 });
