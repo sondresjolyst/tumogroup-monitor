@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.1](https://github.com/sondresjolyst/tumogroup-monitor/compare/v0.3.0...v0.3.1) (2026-12-27)
+
+
+### Dependencies
+
+* **docker:** update node from 26.15.0-slim to 26.15.1-slim ([4a713d7](https://github.com/sondresjolyst/tumogroup-monitor/commit/4a713d746107f16c3c6d24ef4a68557001124c8e))
+* **npm:** update @sjolystinnovation/app-kit from 1.12.0 to 1.15.0 ([df714b3](https://github.com/sondresjolyst/tumogroup-monitor/commit/df714b3563298a8e5ec7a05dfa1a4761c3e7d8c9))
+* **npm:** update cron-parser from 5.10.7 to 5.11.0 ([59882b3](https://github.com/sondresjolyst/tumogroup-monitor/commit/59882b3bb8798c2ea279a41550141b35369c9899))
+* **npm:** update next from 16.5.1 to 16.5.3 ([59882b3](https://github.com/sondresjolyst/tumogroup-monitor/commit/59882b3bb8798c2ea279a41550141b35369c9899))
+
 ## [0.3.0](https://github.com/sondresjolyst/tumogroup-monitor/compare/v0.2.5...v0.3.0) (2026-12-21)
 
 
