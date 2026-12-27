@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@heroicons/react": "2.2.0",
-    "@sjolystinnovation/app-kit": "1.12.0",
+    "@sjolystinnovation/app-kit": "1.15.0",
     "cron-parser": "5.10.7",
     "next": "16.5.1",
     "next-auth": "4.24.15",
